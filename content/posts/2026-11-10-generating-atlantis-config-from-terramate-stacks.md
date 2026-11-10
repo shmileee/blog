@@ -1,129 +1,202 @@
 ---
 title: Generating Atlantis config from Terramate stacks
-description: Atlantis learns which Terramate stacks to plan, and how, from the stacks themselves.
+description: Atlantis learns which Terramate stacks exist, and how to plan each, from the stacks themselves.
 date: 2026-11-10 09:00:00
 categories:
   - terraform
   - terramate
+  - aws
+  - atlantis
 ---
 
-I have run Terraform through [Atlantis](https://www.runatlantis.io/) for
-years. When the repository behind this series moved to
-[Terramate](https://terramate.io/docs/cli/), Atlantis kept working. But it
-only worked because its config file listed every stack, and people kept that
-list up to date by hand.
+A [Terramate](https://terramate.io/docs/cli/) repository describes its
+infrastructure as a tree of small, independently planned units, and
+[Atlantis](https://www.runatlantis.io/) is a natural partner for it: every
+pull request gets a plan, and every apply happens in the open. But Atlantis
+does not read Terramate's tree. It reads its own list of projects, kept in
+`atlantis.yaml`, and the moment that list exists it becomes a second copy of
+the tree that someone has to keep in step with the first.
 
-This post replaces the hand-written list with
+This post introduces
 [terramate-atlantis-config](https://github.com/devops-roast/terramate-atlantis-config),
-a small Go program that writes it from the stacks. Atlantis runs the program
-on every pull request, so nobody writes or commits the file, and a new stack
-is planned as soon as it exists.
+a small Go program that derives that list from the stacks on every pull
+request, and walks through the features you are likely to reach for first:
+generating the list, naming projects, carrying per-stack settings as
+globals, narrowing the list, and deciding where the file is generated. It
+assumes some familiarity with Terramate stacks and globals; if they are new
+to you, the [earlier post on structuring a Terramate monorepo](/blog/posts/structuring-a-terraform-monorepo-with-terramate/)
+is a better starting point.
 
 > [!NOTE] Series and demo
 >
-> Sixth post in a series on Terraform and Terramate, after
-> [Building an interactive TUI for Terramate stacks](/blog/posts/building-an-interactive-tui-for-terramate-stacks/).
-> Every example comes from
-> [shmileee/terramate-atlantis-demo](https://github.com/shmileee/terramate-atlantis-demo),
-> a small public repository with a pull request per example. Tool versions
-> are pinned in its `mise.toml`, and account names are placeholders.
+> First of two posts on Terramate and Atlantis. Every example comes from
+> [terramate-atlantis-demo](https://github.com/shmileee/terramate-atlantis-demo),
+> which pins its tool versions in
+> [`mise.toml`](https://github.com/shmileee/terramate-atlantis-demo/blob/d9edc645f003ed315431e514e72e77e2ce26293f/mise.toml)
+> and its Atlantis server in
+> [`atlantis/Dockerfile`](https://github.com/shmileee/terramate-atlantis-demo/blob/d9edc645f003ed315431e514e72e77e2ce26293f/atlantis/Dockerfile).
+> Transcripts were run with those pins.
 
-## The two tools in this setup
+## A few terms
 
-**Terramate generates code.** The repository is split into **stacks**, one
-Terraform root module per directory. Terramate writes the repetitive parts of
-each stack from shared templates. The values in those templates come from
-**globals**: a directory declares them, and every stack below it inherits
-them. Set `account_name` once in an account's directory, and every stack in
-that account can use it. As in the earlier posts, the generated files are
-committed next to the code.
+Both tools have a name for the same idea, so it helps to pin the vocabulary
+down before going further.
 
-**Atlantis runs Terraform.** It is a small server that listens to pull
-requests:
+A _stack_ is Terramate's unit: one directory with a `stack.tm.hcl` file, one
+Terraform root module, one state. A _project_ is Atlantis' unit: a directory
+(and workspace) that Atlantis plans and applies as one thing. Throughout this
+post a stack becomes at most one project, so the two words describe the
+same directory seen from either side.
 
-1. A pull request changes Terraform code. Atlantis runs `terraform plan` and
-   posts the plan as a comment.
-2. Reviewers read the plan. Someone comments `atlantis apply`, and Atlantis
-   applies it.
-3. The pull request merges.
+Atlantis reads two kinds of configuration. The _repo-level config_ is the
+`atlantis.yaml` at the root of the repository, which lists the projects and
+their per-project settings. The _server-side repo config_, usually called
+`repos.yaml`, lives on the Atlantis server and decides what a repository is
+allowed to set in its own `atlantis.yaml`. A _pre-workflow hook_ is a command
+the server-side config tells Atlantis to run in its checkout of a pull request
+before it reads the repo-level config.
 
-Nobody runs Terraform from a laptop.
+Finally, a project _autoplans_ when a pull request modifies a file matching
+one of its `when_modified` patterns, which are relative to the project's
+directory.
 
-Terramate can run Terraform too, with `terramate run`, or through its paid
-service, [Terramate Cloud](https://terramate.io/). I leave that job to
-Atlantis. Two tools deciding what runs, and in which order, is one too many.
-So each tool does one job, and one piece is missing between them:
+Most of what follows is a translation between the two vocabularies, and the
+table below is a map of it. The last two rows belong to the [next
+post](/blog/posts/planning-terramate-stacks-in-atlantis-without-generated-code/),
+but they are listed here so the shape of the whole is visible:
 
-<figure class="concept-diagram" data-concept-diagram>
-  <div class="diagram-exhibit" data-exhibit role="img"
-       aria-label="Terramate describes the stacks and their globals, terramate-atlantis-config turns them into atlantis.yaml, and Atlantis reads that file to plan and apply">
-    <div class="diagram-exhibit-label">WHO DOES WHAT</div>
-    <div>
-      <span>Terramate: stacks, globals</span><i aria-hidden="true">→</i>
-      <span>terramate-atlantis-config</span><i aria-hidden="true">→</i>
-      <span>atlantis.yaml</span><i aria-hidden="true">→</i>
-      <span>Atlantis: plan, apply</span>
-    </div>
-  </div>
-  <figcaption class="exhibit-caption">Terramate knows the stacks; Atlantis needs them as a list of projects. The generator is the step in between.</figcaption>
-</figure>
+| Terramate has | Atlantis needs | Covered in |
+| --- | --- | --- |
+| a stack directory | a project with a `dir` | this post |
+| the stack's path | a unique project `name` | this post |
+| `atlantis_*` globals | per-project settings | this post |
+| `after` and `before` | `depends_on` and order groups | the next post |
+| files a stack reads | `when_modified` patterns | the next post |
 
-## What Atlantis needs to know
+## Why Atlantis misses a new stack
 
-Atlantis works in **projects**. A project is a directory to run Terraform in,
-plus settings for how to run it:
+Atlantis can run without any `atlantis.yaml` at all. In that mode it
+discovers projects on its own, by looking at which directories a pull
+request touched. Most Terramate repositories outgrow this quickly, because
+discovery gives every project the same settings: there is no way to say that
+production stacks run a stricter workflow, or need more approvals before
+apply, than development ones. Those settings live in `atlantis.yaml`, and so
+an `atlantis.yaml` appears.
 
-- the **workflow**, which is the list of steps for plan and apply;
-- the Terraform version;
-- the **apply requirements**, which must all be true before apply is allowed.
+The catch is in how Atlantis treats discovery once that file exists. Its
+[repo-level config documentation](https://www.runatlantis.io/docs/repo-level-atlantis-yaml.html)
+puts it in one line: in the default `auto` mode, "projects will be discovered
+only if the repo has no `projects` configured." List one project and
+discovery switches off for all of them.
 
-In a Terramate repository, each stack is one project.
+The failure that follows is a quiet one. A pull request adds a new stack. It
+is not in the list, so Atlantis plans nothing and says nothing about it; the
+pull request looks clean, it merges, and the stack never reaches the cloud.
+Nothing failed, which is exactly why nobody notices.
 
-With no config, Atlantis guesses the projects. It looks at the files a pull
-request changes, and plans the directories they sit in, all with the same
-default settings. That works until some stacks need different treatment. In
-this series, production stacks run an extra check during plan, and must be
-up to date with `main` before apply. Those are project settings, and the only
-place to declare projects is an `atlantis.yaml` file at the repository root.
+There are two obvious fixes, and both are reasonable. The first is
+discipline: whoever adds a stack also adds its project, and reviewers check.
+That works, right up until the first time it doesn't, and the cost of that
+one time is an unapplied stack. The second is to set `autodiscover.mode` to
+`enabled`, which makes Atlantis discover unlisted directories even when
+projects are configured. That closes the gap, but per-project settings
+belong to entries in the list, and a discovered project has no entry. A new
+production stack would be planned and applied under whatever the server's
+defaults happen to be.
 
-The catch is that the file is all or nothing. Once it lists any project,
-Atlantis stops guessing. In the default `auto` mode,
-[the Atlantis docs](https://www.runatlantis.io/docs/repo-level-atlantis-yaml#autodiscovery-config)
-put it plainly: "projects will be discovered only if the repo has no
-`projects` configured." So every stack must be in the file, and a missing one
-fails without a sound:
+Set side by side, the options differ less in whether a new stack gets
+planned than in where its settings come from:
 
-1. Someone adds a stack and forgets to add it to `atlantis.yaml`.
-2. Atlantis plans nothing for it, and says nothing.
-3. The pull request looks clean, and merges.
-4. The new stack never reaches the cloud.
+| Approach | New stack planned? | Its settings come from |
+| --- | --- | --- |
+| List projects by hand | only once listed | its list entry, kept by reviewers |
+| `autodiscover.mode: enabled` | yes | the server's defaults |
+| Generate the list | yes | the stack's own globals |
 
-In the repository behind this series, with roughly five hundred stacks, the
-file is a second copy of the whole stack tree, kept in sync by hand. Yet
-Terramate already knows every stack, and the globals already say which
-account each one belongs to. The file should be generated from them.
-
-## Generating atlantis.yaml from the stacks
-
-terramate-atlantis-config is that generator. It follows
+What the first two have in common is that the list is still maintained
+beside the tree rather than derived from it. That suggests a rule of thumb:
+when one file describes another, generate it. This is the same reasoning
+behind
 [terragrunt-atlantis-config](https://github.com/transcend-io/terragrunt-atlantis-config),
-which does the same job for Terragrunt repositories. It reads the repository
-with Terramate's own Go packages, as the stacks explorer in the previous post
-did. So it sees exactly what Terramate sees: every stack, and the final
-globals of each. Then it writes one Atlantis project per stack.
+which does this job for Terragrunt and which the Atlantis
+[pre-workflow hook documentation](https://www.runatlantis.io/docs/pre-workflow-hooks.html)
+uses as its own example. terramate-atlantis-config applies the idea to
+Terramate stacks, their globals and their ordering.
 
-Install it with Homebrew, `go install` or [mise](https://mise.jdx.dev/), and
-run it from the repository root:
+## The demo repository
 
-```bash
-brew install --cask devops-roast/tap/terramate-atlantis-config
-terramate-atlantis-config generate --output atlantis.yaml
-# Generated atlantis.yaml with 5 projects
+It's easier to discuss this with something concrete, so the rest of this
+post uses the demo repository, which is wired to a real Atlantis server. Its
+stacks hold only `terraform_data` resources, so they plan without any cloud
+credentials. Here is its layout, abridged to the files that matter:
+
+```text
+.terramate-atlantis.yaml
+atlantis/repos.yaml
+stacks/
+├── aws/
+│   ├── aws.tm.hcl
+│   ├── acme-development/
+│   │   ├── account.tm.hcl
+│   │   └── eu-west-1/
+│   │       ├── app/
+│   │       └── network/
+│   └── acme-production/
+│       ├── account.tm.hcl
+│       └── eu-west-1/
+│           ├── app/
+│           ├── manual/
+│           ├── network/
+│           └── skipped/
+└── imports/
+    └── context.tm.hcl
 ```
 
-A stack with no Atlantis settings of its own comes out as:
+There are two accounts, each with an `account.tm.hcl` holding the globals
+for every stack below it. Production has two extra stacks, `manual` and
+`skipped`, whose names hint at what they will demonstrate. Each scenario
+below has a matching
+[pull request](https://github.com/shmileee/terramate-atlantis-demo/pulls)
+showing Atlantis' actual response.
 
-```yaml title="atlantis.yaml"
+## Generating the project list
+
+The tool has one main command. Run from the repository root, it finds every
+stack and writes one project per stack:
+
+```text
+$ terramate-atlantis-config generate
+Generated atlantis.yaml with 5 projects
+```
+
+It reads stack definitions and globals through the Terramate SDK, so the
+`terramate` CLI is not needed to run it, and it changes nothing except the
+file it writes. The output path comes from `.terramate-atlantis.yaml`, the
+tool's own config file, which in the demo holds just two settings:
+
+```yaml title=".terramate-atlantis.yaml"
+output: atlantis.yaml
+apply_requirements: [mergeable]
+```
+
+The same settings can be passed as flags, such as
+`--apply-requirements mergeable`, and a flag overrides the file. The file is
+the better home for anything that should hold for every run, because the
+same settings then apply on a laptop, in CI and on the Atlantis server
+without anyone repeating them.
+
+The second line is a default for every project: a pull request has to be
+mergeable before Atlantis will apply it. Here is the first of the generated
+projects:
+
+```yaml
+# Generated by terramate-atlantis-config. DO NOT EDIT.
+# Re-generate with: terramate-atlantis-config generate
+version: 3
+automerge: false
+parallel_plan: true
+parallel_apply: true
+projects:
   - name: acme-development-eu-west-1-app
     dir: stacks/aws/acme-development/eu-west-1/app
     apply_requirements:
@@ -134,30 +207,69 @@ A stack with no Atlantis settings of its own comes out as:
         - '*.tf'
         - '*.tf.json'
         - .terraform.lock.hcl
+# ... four more projects ...
 ```
 
-Field by field:
+Here we have a project per stack, with its `dir` set to the stack's path and
+autoplan watching the stack's Terraform files. The repository has six stacks
+but only five projects; the missing one is `skipped`, for reasons we'll come
+to shortly. Before that, the project name deserves a closer look, because it
+is the one part of this file that people end up typing.
 
-- `name` is what you type in a comment, as in
-  `atlantis plan -p acme-development-eu-west-1-app`. It is the stack's path
-  without `stacks/aws/`, the prefix every stack shares.
-- `dir` is where Atlantis runs Terraform.
-- `autoplan` makes Atlantis plan the project without being asked, when the
-  pull request changes a file that matches one of the `when_modified`
-  patterns. The patterns are relative to `dir`. These three are the defaults.
-- `apply_requirements` lists what must be true before `atlantis apply` runs.
-  Here, `mergeable` comes from a repository-wide default,
-  [shown later](#defaults-for-the-whole-repository).
+## How projects are named
+
+An Atlantis project's name is optional, but it must be unique across the
+repository, and names are what you pass to `atlantis plan -p` when you want
+one project rather than all of them. The tool derives the name from the
+stack's path, and it has four strategies for doing so. Running each against
+the demo gives these names for the development `app` stack:
+
+| Strategy | Name of the development `app` stack |
+| --- | --- |
+| `auto-strip` (default) | `acme-development-eu-west-1-app` |
+| `stack-name` | `aws-acme-development-eu-west-1-app` |
+| `last-n`, depth 2 | `acme-development-eu-west-1-app` |
+| `full` | `stacks-aws-acme-development-eu-west-1-app` |
+
+`auto-strip` removes the path segments that every stack shares, here
+`stacks/aws/`, since they carry no information. `full` keeps them.
+`stack-name` uses the stack's `name` attribute and up to three parent
+directories.
+
+The `last-n` row is the interesting one. With a depth of two, both `app`
+stacks would be called `eu-west-1-app`, so the tool adds parent segments to
+each until they differ, and the result is the same as `auto-strip`. The
+`manual` stack exists in only one account, so nothing collides and it
+keeps the short name, `eu-west-1-manual`. A strategy is a starting point;
+uniqueness always wins.
+
+For an introduction the default is the right choice, and the
+[project naming documentation](https://github.com/devops-roast/terramate-atlantis-config/blob/80324c4dbdb4be354760c6bfa12444d684ae9877/docs/project-naming.md)
+covers the rest. There is one property of `auto-strip` that matters later,
+though: because the shared prefix depends on every stack, adding a stack in
+a new place can change it. We'll return to that under the limits below.
 
 ## Per-stack settings as globals
 
-Most stacks need nothing more. For the ones that do, the settings go where
-Terramate already keeps per-stack values: in globals. Any global whose name
-starts with `atlantis_` becomes a setting on that stack's project. And since
-globals pass down the directory tree, one setting on an account reaches every
-stack in it.
+Generating the list solves the missing-project problem, but on its own it
+would just reproduce what discovery already did. The more useful part is
+that per-project settings come from the stacks too, as Terramate
+[globals](https://terramate.io/docs/cli/code-generation/variables/globals)
+whose names start with `atlantis_`. The tool knows seven of them:
 
-The demo's production account sets two:
+| Global | Type | Effect on the project |
+| --- | --- | --- |
+| `atlantis_skip` | bool | no project at all |
+| `atlantis_workflow` | string | sets `workflow` |
+| `atlantis_apply_requirements` | list | sets `apply_requirements` |
+| `atlantis_autoplan` | bool | turns autoplan on or off |
+| `atlantis_terraform_version` | string | sets `terraform_version` |
+| `atlantis_extra_deps` | list | adds `when_modified` entries |
+| `atlantis_when_modified` | list | replaces `when_modified` |
+
+Globals are inherited: a global set in a directory applies to every stack
+below it. That makes the account directory the natural place for settings
+that differ by environment. The production account sets two:
 
 ```hcl title="stacks/aws/acme-production/account.tm.hcl"
 globals {
@@ -171,160 +283,26 @@ globals {
 }
 ```
 
-- `atlantis_workflow` picks the `production` workflow. The workflow itself
-  is defined on the Atlantis server,
-  [further down](#generating-the-file-inside-atlantis).
-- `atlantis_apply_requirements` asks for two checks. `mergeable` means the
-  pull request has no conflicts. `undiverged` means it is up to date with
-  `main`, so the plan was made against the latest code.
+Every production project picks both up, while the development projects keep
+the repository default:
 
-A single stack can also set something for itself. In the same account, one
-stack is left out of Atlantis, and another is planned only on request:
-
-```hcl title="stacks/aws/acme-production/eu-west-1/skipped/stack.tm.hcl"
-globals {
-  # Not an Atlantis project at all.
-  atlantis_skip = true
-}
+```yaml
+  - name: acme-production-eu-west-1-network
+    dir: stacks/aws/acme-production/eu-west-1/network
+    workflow: production
+    apply_requirements:
+      - mergeable
+      - undiverged
+    # ... autoplan, as before ...
 ```
 
-```hcl title="stacks/aws/acme-production/eu-west-1/manual/stack.tm.hcl"
-globals {
-  # An Atlantis project that is planned only when someone asks for it.
-  atlantis_autoplan = false
-}
-```
+`undiverged` additionally blocks an apply if `main` has changed since the
+last plan; it needs the `merge` checkout strategy, which the demo's Compose
+file sets. The `production` workflow itself is not defined in
+`atlantis.yaml`. It lives in the server-side config, the demo's
+`atlantis/repos.yaml`, and adds one step before the plan:
 
-As a result, `skipped` gets no project. `manual` gets one that mixes its own
-setting with the ones it inherits from its account:
-
-<figure class="concept-diagram wide" data-concept-diagram>
-  <div class="diagram-exhibit" data-exhibit>
-    <svg viewBox="0 0 640 248" role="img" aria-label="Three sources feed the manual project. The stack's directory, acme-production/eu-west-1/manual, gives the project its name and dir. The account's account.tm.hcl sets atlantis_workflow and atlantis_apply_requirements, which become the project's workflow and apply_requirements. The stack's own stack.tm.hcl sets atlantis_autoplan to false, which becomes autoplan enabled false.">
-      <defs>
-        <marker id="tac-arrow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M0 0 L10 5 L0 10 z" fill="var(--color-border)" />
-        </marker>
-      </defs>
-      <rect x="8" y="8" width="268" height="52" rx="6" fill="var(--color-surface)" stroke="var(--color-border)" />
-      <text x="20" y="29" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)">acme-production/</text>
-      <text x="20" y="47" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">eu-west-1/manual</text>
-      <path d="M18 60 V116 H26" stroke="var(--color-border)" fill="none" />
-      <rect x="28" y="90" width="248" height="52" rx="6" fill="var(--color-surface)" stroke="var(--color-border)" />
-      <text x="40" y="111" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)">account.tm.hcl</text>
-      <text x="40" y="129" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">workflow, apply requirements</text>
-      <path d="M38 142 V198 H46" stroke="var(--color-border)" fill="none" />
-      <rect x="48" y="172" width="228" height="52" rx="6" fill="var(--color-surface)" stroke="var(--color-border)" />
-      <text x="60" y="193" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)">manual/stack.tm.hcl</text>
-      <text x="60" y="211" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">atlantis_autoplan = false</text>
-      <path d="M276 34 C 330 34, 330 85, 384 85" stroke="var(--color-border)" fill="none" marker-end="url(#tac-arrow-a)" />
-      <path d="M276 116 C 330 116, 330 127, 384 127" stroke="var(--color-border)" fill="none" marker-end="url(#tac-arrow-a)" />
-      <path d="M276 116 C 330 116, 330 169, 384 169" stroke="var(--color-border)" fill="none" marker-end="url(#tac-arrow-a)" />
-      <path d="M276 198 C 330 198, 330 211, 384 211" stroke="var(--color-border)" fill="none" marker-end="url(#tac-arrow-a)" />
-      <rect x="372" y="8" width="260" height="232" rx="6" fill="var(--color-surface)" stroke="var(--color-border)" />
-      <text x="388" y="32" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)">manual project</text>
-      <text x="388" y="49" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">in the generated atlantis.yaml</text>
-      <rect x="388" y="70" width="228" height="30" rx="4" fill="var(--color-accent-surface)" stroke="var(--color-accent-border)" />
-      <text x="402" y="90" font-family="var(--font-mono)" font-size="12" fill="var(--color-accent)">name, dir</text>
-      <rect x="388" y="112" width="228" height="30" rx="4" fill="var(--color-accent-surface)" stroke="var(--color-accent-border)" />
-      <text x="402" y="132" font-family="var(--font-mono)" font-size="12" fill="var(--color-accent)">workflow: production</text>
-      <rect x="388" y="154" width="228" height="30" rx="4" fill="var(--color-accent-surface)" stroke="var(--color-accent-border)" />
-      <text x="402" y="174" font-family="var(--font-mono)" font-size="12" fill="var(--color-accent)">apply_requirements</text>
-      <rect x="388" y="196" width="228" height="30" rx="4" fill="var(--color-accent-surface)" stroke="var(--color-accent-border)" />
-      <text x="402" y="216" font-family="var(--font-mono)" font-size="12" fill="var(--color-accent)">autoplan.enabled: false</text>
-    </svg>
-  </div>
-  <figcaption class="exhibit-caption">The path names the project; the globals above the stack, and its own, fill in the rest.</figcaption>
-</figure>
-
-The full list of settings is short. The tool checks each one's type. A wrong
-type stops it with an error, and an unknown `atlantis_*` name, usually a
-typo, prints a warning.
-
-| Global | Type | Effect |
-| --- | --- | --- |
-| `atlantis_skip` | bool | leave the stack out |
-| `atlantis_workflow` | string | project `workflow` |
-| `atlantis_autoplan` | bool | autoplan on or off |
-| `atlantis_terraform_version` | string | project `terraform_version` |
-| `atlantis_when_modified` | list | replaces the default patterns |
-| `atlantis_extra_deps` | list | added to the default patterns |
-| `atlantis_apply_requirements` | list | project `apply_requirements` |
-
-## Defaults for the whole repository
-
-Settings meant for every project go in `.terramate-atlantis.yaml` at the
-repository root. The demo's file is two lines:
-
-```yaml title=".terramate-atlantis.yaml"
-output: atlantis.yaml
-apply_requirements: [mergeable]
-```
-
-Each key in the file matches a command-line flag. A flag given on the command
-line wins over the file, and an unknown key is an error.
-
-With this file, every development project gets `mergeable`. The production
-projects keep their account's two requirements, because a stack's own global
-always wins. When a setting is declared in several places, the first one in
-this order is used:
-
-<figure class="concept-diagram" data-concept-diagram>
-  <div class="diagram-exhibit" data-exhibit role="img"
-       aria-label="Order for workflow and apply requirements: the stack's atlantis global, then a mapping from stack tags, then the config file, then the Atlantis server's own settings">
-    <div class="diagram-exhibit-label">FIRST ONE THAT SETS IT WINS</div>
-    <div>
-      <span>stack global</span><i aria-hidden="true">→</i>
-      <span>tag mapping</span><i aria-hidden="true">→</i>
-      <span>config file</span><i aria-hidden="true">→</i>
-      <span>Atlantis server</span>
-    </div>
-  </div>
-  <figcaption class="exhibit-caption">The tag mapping is optional and unused here; anything left unset falls back to the server.</figcaption>
-</figure>
-
-## Generating the file inside Atlantis
-
-The tool can run on a laptop, and its output can be committed. But then
-`atlantis.yaml` is one more generated file that someone has to remember to
-regenerate. That is the problem this post started with. It is better to let
-Atlantis generate the file itself.
-
-Atlantis supports
-[pre-workflow hooks](https://www.runatlantis.io/docs/pre-workflow-hooks#dynamic-repo-config-generation):
-commands it runs in its own copy of the pull request, after cloning it and
-before reading `atlantis.yaml`. Generating the repository config is one of
-the uses the Atlantis docs describe. Run the tool there, and the file always
-matches the branch being planned, including any stack added in that same pull
-request:
-
-<figure class="concept-diagram" data-concept-diagram>
-  <div class="diagram-exhibit" data-exhibit role="img"
-       aria-label="Pull request path: Atlantis clones the pull request, the pre-workflow hook writes atlantis.yaml, Atlantis plans each matching project and comments the plans">
-    <div class="diagram-exhibit-label">EVERY PULL REQUEST</div>
-    <div>
-      <span>clone</span><i aria-hidden="true">→</i>
-      <span>hook writes atlantis.yaml</span><i aria-hidden="true">→</i>
-      <span>autoplan</span><i aria-hidden="true">→</i>
-      <span>plan comment</span>
-    </div>
-  </div>
-  <figcaption class="exhibit-caption">A stack added in the pull request is already in the file.</figcaption>
-</figure>
-
-Hooks are set on the server, not in the repository. They go in `repos.yaml`,
-the Atlantis server's own config file, which no pull request can change:
-
-```yaml title="atlantis/repos.yaml"
-repos:
-  - id: /.*/
-    pre_workflow_hooks:
-      - run: terramate-atlantis-config generate --output atlantis.yaml
-        description: terramate-atlantis-config
-    allowed_overrides:
-      - workflow
-      - apply_requirements
-
+```yaml title="atlantis/repos.yaml (excerpt)"
 workflows:
   production:
     plan:
@@ -334,80 +312,296 @@ workflows:
         - plan
 ```
 
-It does three things:
+The two remaining stacks each set a single global of their own. `skipped`
+sets `atlantis_skip = true`, which leaves it out of the generated file
+entirely, and `manual` sets `atlantis_autoplan = false`, which keeps it in
+the file but stops Atlantis from planning it until someone asks. Putting
+the account's globals and the stacks' own together, the six stacks come
+out like this:
 
-- `pre_workflow_hooks` runs the tool before every plan.
-- `allowed_overrides` lets the generated `atlantis.yaml` pick a workflow and
-  set apply requirements. Atlantis does not let a repository change either
-  one unless the server allows it.
-- `workflows` defines `production`: the default plan, with a
-  `terraform validate` step before it.
+| Stack | `workflow` | `apply_requirements` |
+| --- | --- | --- |
+| development `app`, `network` | server default | `mergeable` |
+| production `app`, `network` | `production` | `mergeable`, `undiverged` |
+| production `manual`, autoplan off | `production` | `mergeable`, `undiverged` |
+| production `skipped` | no project | no project |
 
-The tool must be installed in the Atlantis image, next to Terraform. The
-demo's
-[`Dockerfile`](https://github.com/shmileee/terramate-atlantis-demo/blob/main/atlantis/Dockerfile)
-downloads both. Two server settings are worth copying as well:
+Nothing in that table was written per stack except the last two rows, and
+those were written in the stacks they describe. A new production stack
+lands in the second row without anyone deciding that it should.
 
-- `ATLANTIS_FAIL_ON_PRE_WORKFLOW_HOOK_ERROR=true` makes a failed hook fail the
-  pull request. Without it, Atlantis quietly carries on without a project
-  list.
-- `ATLANTIS_CHECKOUT_STRATEGY=merge` is required for the `undiverged`
-  requirement to work.
+### What the server must allow
 
-On the demo, the hook took about ten milliseconds. Each example below is a
-pull request, and its description says what to look for:
+There is one trap here worth knowing about in advance. Atlantis only accepts
+an `atlantis.yaml` whose keys the server-side config allows, and if a single
+project breaks that rule it rejects the _whole_ file, not just that
+project. A file generated with the tool's defaults uses none of the
+restricted keys, but the settings above do:
 
-| Pull request | What Atlantis does |
-| --- | --- |
-| [Add a new stack](https://github.com/shmileee/terramate-atlantis-demo/pull/1) | plans it right away, though nobody edited `atlantis.yaml` |
-| [Change a stack in each account](https://github.com/shmileee/terramate-atlantis-demo/pull/2) | plans both; only the production one runs the `production` workflow |
-| [Change the skipped and manual stacks](https://github.com/shmileee/terramate-atlantis-demo/pull/3) | ignores `skipped`; plans `manual` only on `atlantis plan -p` |
+| The generated file has | Because of | The server must allow |
+| --- | --- | --- |
+| a project `workflow` | `atlantis_workflow` | `workflow` in `allowed_overrides` |
+| project `apply_requirements` | the global, or a default in the config file | `apply_requirements` in `allowed_overrides` |
+| a top-level `workflows` block | generated workflows | `allow_custom_workflows`, set to `true` |
 
-## Checking it in CI
+The demo uses the first two, so its server-side config allows both:
 
-Atlantis only reports a problem once it plans. A plain CI job catches two
-mistakes earlier:
-
-- committed generated code that is out of date;
-- an `atlantis.yaml` that Atlantis would reject, such as one with two
-  projects of the same name.
-
-The demo's
-[CI workflow](https://github.com/shmileee/terramate-atlantis-demo/blob/main/.github/workflows/ci.yaml)
-checks both, using the tool's own GitHub Action:
-
-```yaml title=".github/workflows/ci.yaml"
-      - name: Committed generated files are up to date
-        run: terramate generate --detailed-exit-code
-
-      - uses: devops-roast/terramate-atlantis-config@v1
-        with:
-          output: atlantis.yaml
-
-      - name: atlantis.yaml is valid
-        run: terramate-atlantis-config validate atlantis.yaml
+```yaml title="atlantis/repos.yaml (excerpt)"
+repos:
+  - id: /.*/
+    pre_workflow_hooks:
+      - run: terramate-atlantis-config generate --output atlantis.yaml
+        description: terramate-atlantis-config
+    allowed_overrides:
+      - workflow
+      - apply_requirements
 ```
 
-## Limitations
+The [troubleshooting guide](https://github.com/devops-roast/terramate-atlantis-config/blob/80324c4dbdb4be354760c6bfa12444d684ae9877/docs/troubleshooting.md)
+lists the messages Atlantis prints when a key is missing, such as
+`repo config not allowed to set 'workflow' key`. The practical consequence
+is an ordering rule for rollouts: allow the key on the server first, and
+only then add the global that produces it.
 
-The tool reads the repository with Terramate's Go packages, which are not a
-public API. A Terramate release that changes how globals work can need a new
-release of the tool.
+### Misspelled and mistyped globals
 
-Atlantis only notices changes to files inside a stack's directory, because
-the default `when_modified` patterns are relative to it. A global lives
-outside. Change one in `account.tm.hcl`, and no stack directory has changed.
+A misspelled global fails softly. The tool reads only the globals it knows
+and warns about any other `atlantis_*` name. Renaming `atlantis_workflow`
+to `atlantis_workflows` in the production account gives:
 
-This demo gets away with it because Terramate's generated code is committed.
-The global change makes Terramate rewrite a generated `.tf` file in every
-stack of that account, and those files match `*.tf`. A file outside the stack
-that Terramate does not rewrite, such as a module the stack calls, has to be
-added by hand with `atlantis_extra_deps`.
+```text
+Warning: unknown global "atlantis_workflows" (stacks: stacks/aws/acme-production/eu-west-1/app, stacks/aws/acme-production/eu-west-1/manual, stacks/aws/acme-production/eu-west-1/network and 1 more) is ignored; known atlantis globals: atlantis_apply_requirements, atlantis_autoplan, atlantis_extra_deps, atlantis_skip, atlantis_terraform_version, atlantis_when_modified, atlantis_workflow
+```
 
-## What's next?
+The run still succeeds, and the production projects quietly lose their
+workflow, so the warning deserves a place in CI logs where someone will see
+it. A global of the wrong _type_ is treated differently. Setting
+`atlantis_autoplan = "no"` in the `manual` stack fails the run rather than
+guessing what was meant:
 
-Committing generated code keeps Atlantis planning the right stacks. But it
-also turns one global change into a diff in every stack below it.
-[Planning Terramate stacks in Atlantis without generated code](/blog/posts/planning-terramate-stacks-in-atlantis-without-generated-code/)
-takes the generated Terraform out of git as well, and shows how the tool
-keeps Atlantis planning exactly the stacks a change affects.
+```text
+Error: discovering stacks: extracting atlantis globals for stack "/stacks/aws/acme-production/eu-west-1/manual": atlantis_autoplan must be bool
+```
+
+The difference is deliberate, as far as I can tell: an unknown name might
+belong to some other tool's convention, while a known name with the wrong
+type can only be a mistake.
+
+## Generating only part of the list
+
+So far every stack has become a project. Most of the time that is what you
+want, but there are occasions to narrow the list: a repository shared by
+two Atlantis servers, say, or a directory of stacks that some other system
+applies. The tool has filters by path and by Terramate tag, and each has an
+include and an exclude form. Run against the demo, the path filters give:
+
+| Flags | Projects generated |
+| --- | --- |
+| none | all five |
+| `--filter-path stacks/aws/acme-production` | the three production projects |
+| `--exclude-path '**/manual'` | four: all but `manual` |
+| `--filter-path '**/network'` | the two `network` projects |
+
+A pattern selects a directory and everything nested under it, `*` matches
+within one path segment and `**` across any number of them. The tag forms,
+`--filter` and `--exclude-tags`, take the same syntax as `terramate run
+--tags` and match the `tags` attribute of a stack; the demo's stacks have no
+tags, so they are not shown here.
+
+Two properties of filters are easy to miss. A filter never renames a
+project, because names are always computed against every stack that isn't
+skipped, so a project called `acme-production-eu-west-1-app` keeps that name
+whether or not a given run includes it. And `atlantis_skip` is applied after
+the filters, so a skipped stack stays skipped whatever the flags say.
+
+There is also a third kind of filter, `--changed`, which keeps only the
+stacks Terramate considers changed against a Git ref. It sounds like the
+obvious thing to run on a pull request, and the next post explains why it is
+usually not.
+
+## Where the file is generated
+
+The `repos.yaml` above also answers a question the tool leaves open: where
+`atlantis.yaml` gets generated. There are two reasonable answers, and the
+choice is a tradeoff rather than a best practice.
+
+The first is to generate the file locally and commit it. A
+[pre-commit](https://pre-commit.com/) hook regenerates it on every commit,
+and CI fails the build when the committed copy is stale. `--check` makes
+that decision with an exit code, and `--diff` shows why. Adding a `dns`
+stack to the development account without regenerating gives:
+
+```text
+$ terramate-atlantis-config generate --check --diff
+--- atlantis.yaml
++++ atlantis.yaml
+@@ -7,6 +7,16 @@
+ projects:
+   - name: acme-development-eu-west-1-app
+     dir: stacks/aws/acme-development/eu-west-1/app
++    apply_requirements:
++      - mergeable
++    autoplan:
++      enabled: true
++      when_modified:
++        - '*.tf'
++        - '*.tf.json'
++        - .terraform.lock.hcl
++  - name: acme-development-eu-west-1-dns
++    dir: stacks/aws/acme-development/eu-west-1/dns
+     apply_requirements:
+       - mergeable
+     autoplan:
+atlantis.yaml is out of date, run the same command without --check and --diff to update it
+```
+
+The diff is a little awkward to read, because projects are sorted by
+directory and the new one slots in after `app`, but the exit code of `1` is
+what CI acts on. A companion command, `validate`, checks an existing file
+for the problems that would make Atlantis reject it, such as duplicate
+project names or a `depends_on` entry that names no project:
+
+```text
+$ terramate-atlantis-config validate atlantis.yaml
+atlantis.yaml is valid
+```
+
+Committing keeps every change to the project list visible in review, which
+is valuable when the list is short and changes rarely. Its cost is that
+every new stack, rename, or settings change produces a diff in a generated
+file that reviewers mostly skim.
+
+The second is to let Atlantis generate it, with the pre-workflow hook shown
+earlier. Atlantis clones the pull request, runs the hook, and only then
+reads `atlantis.yaml`, so the file exists only in Atlantis' checkout and
+never in Git:
+
+<figure class="concept-diagram" data-concept-diagram>
+  <div class="diagram-exhibit" data-exhibit role="img"
+       aria-label="First, in Atlantis' clone of the pull request, the pre-workflow hook writes atlantis.yaml. Then Atlantis reads it and autoplans the projects whose patterns match.">
+    <div class="diagram-exhibit-label">FIRST · THE HOOK WRITES</div>
+    <div>
+      <span>atlantis.yaml</span>
+    </div>
+    <div class="diagram-exhibit-label diagram-exhibit-label-secondary">THEN · ATLANTIS</div>
+    <div>
+      <span>reads it</span><i aria-hidden="true">→</i>
+      <span>autoplans</span>
+    </div>
+  </div>
+  <figcaption class="exhibit-caption">The hook writes the file into Atlantis' clone of the pull request before Atlantis reads any repo-level config, which is what lets the file be generated rather than committed.</figcaption>
+</figure>
+
+This needs the binary in the Atlantis image (the demo's Dockerfile installs
+a checksummed release), and it means nobody reviews the generated file at
+all. It also adds a failure mode that committing does not have.
+
+> [!WARNING] A failing hook does not stop Atlantis
+>
+> The Atlantis
+> [pre-workflow hook documentation](https://www.runatlantis.io/docs/pre-workflow-hooks.html)
+> says that by default hooks "do not prevent Atlantis from executing its
+> workflows", `plan` and `apply`, "even if a `run` command exits with an
+> error."
+> When a hook writes the file, set `ATLANTIS_FAIL_ON_PRE_WORKFLOW_HOOK_ERROR`
+> to `true`, as the demo's Compose file does, so a broken generation step
+> stops the run instead of letting Atlantis carry on without the file.
+
+Laid out side by side, the two setups trade review for noise:
+
+| What changes | Commit the file | Generate it in Atlantis |
+| --- | --- | --- |
+| Runs the tool | pre-commit hook, CI `--check` | a pre-workflow hook |
+| The file in review | every change, as a diff | never; only its inputs |
+| The Atlantis image needs | nothing extra | the tool's binary |
+| A stale file is caught by | `--check` in CI | can't be stale |
+| Tool warnings appear in | the committer's terminal, CI | the hook's job page in Atlantis |
+
+The last row is worth a word. Atlantis does not post a hook's output as a
+comment. It shows it on a job page on the Atlantis server, linked from the
+hook's `atlantis/pre_workflow_hook` status on the pull request, so a warning
+such as the misspelled global above is seen only by someone who clicks
+through. With the file generated on the server, it's worth also
+running the tool in CI, if only to put its warnings in front of the person
+who caused them.
+
+The demo takes the second path, because the project list is fully
+determined by files that _are_ reviewed. If you would want to read the
+file, commit it; if it would only ever be rubber-stamped, generate it.
+
+## What the pull requests show
+
+Each of the demo's three pull requests isolates one behavior:
+
+| Pull request | Changes | Atlantis plans |
+| --- | --- | --- |
+| [#1](https://github.com/shmileee/terramate-atlantis-demo/pull/1) | adds a development stack, `new-stack` | the new stack |
+| [#2](https://github.com/shmileee/terramate-atlantis-demo/pull/2) | `network` in both accounts | both, production with `validate` |
+| [#3](https://github.com/shmileee/terramate-atlantis-demo/pull/3) | `skipped`, `manual` and development `app` | `app` only |
+
+In the first, nobody edited `atlantis.yaml`. The hook generated it, found
+the stack, and Atlantis planned it under its derived name:
+
+```text
+Ran Plan for project: `acme-development-eu-west-1-new-stack` dir: `stacks/aws/acme-development/eu-west-1/new-stack` workspace: `default`
+```
+
+This is the failure from the start of the post, closed: a new stack is
+planned because it exists, not because someone remembered to list it.
+
+In the second, both `network` projects are planned, but only the production
+plan begins with `Success! The configuration is valid.`, the output of the
+`validate` step its workflow adds. The two plans differ because the
+directories above them differ, and nothing about either project was written
+by hand.
+
+In the third, `skipped` does not appear anywhere, since it is not a
+project. `manual` is a project, but it waits until someone comments:
+
+```text
+atlantis plan -p acme-production-eu-west-1-manual
+```
+
+That comment is also why the naming discussion earlier matters: a project
+name is part of how people operate the repository, not only an identifier
+in a file.
+
+## Limits of this approach
+
+Generating the list removes one kind of drift, but it does not make Atlantis
+understand Terramate, and a few limits are worth stating plainly.
+
+Project names are derived, so they can move. `auto-strip` removes whatever
+prefix all stacks share, and adding a stack outside `stacks/aws/` would
+change that prefix and rename every project, along with every
+`atlantis plan -p` command that names one. Filters never rename projects,
+but changes to the tree can. Pinning the prefix with
+`--project-name-prefix` (`project_name_prefix` in the config file) avoids
+this, and the next post shows it happening.
+
+The default `when_modified` patterns look only at a stack's own directory.
+That is fine here, because the demo commits Terramate's generated code, so a
+change to a global that the generated code reads also changes the `.tf`
+files in every stack below it. Stop committing that code and a change to a
+global plans nothing at all, which is the subject of the next post.
+
+Lastly, the two demos in this series have six and five stacks. How
+generation time grows with hundreds of stacks is not measured here, and I'd
+encourage trying the tool against a copy of a real repository before relying
+on it.
+
+## Where to from here?
+
+We've seen how a generated `atlantis.yaml` keeps the project list in step
+with the stacks, how project names are derived, how `atlantis_*` globals
+carry per-stack settings down the tree, and what changes depending on where
+the file is generated. The idea underneath is small: the stacks already
+describe what Atlantis needs to know, so Atlantis should learn it from them.
+
+The [next
+post](/blog/posts/planning-terramate-stacks-in-atlantis-without-generated-code/)
+takes the obvious next step of removing Terramate's generated code from Git
+too, and deals with what Atlantis loses when it does. In the meantime, the
+demo repository is built to be forked: `make up` starts an Atlantis server
+against your copy, and `make e2e` opens the pull requests above and checks
+Atlantis' answers.
