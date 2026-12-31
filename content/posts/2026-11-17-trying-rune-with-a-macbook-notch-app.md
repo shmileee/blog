@@ -21,9 +21,9 @@ and most of the code in this post was written by a coding agent.
 To try it, I built something small:
 [Notch Assistant](https://github.com/shmileee/notch-assistant), a panel
 that hangs off the MacBook notch and shows my FireHydrant on-call
-rotation and open incidents. This post is a short tour of the app, of
-what Rune was like to build it with, and of how Rune sits next to the
-Rust UI frameworks that came before it.
+rotation and open incidents. I'll give you a quick tour of the app, share
+what it was like to build with Rune, and compare it with other Rust UI
+frameworks.
 
 > [!NOTE] Source
 >
@@ -31,14 +31,13 @@ Rust UI frameworks that came before it.
 > [notch-assistant](https://github.com/shmileee/notch-assistant/tree/c218d0d800affe8a6c810428887f776cc2f55eb5)
 > at `c218d0d`, which pins Rune in
 > [`Cargo.toml`](https://github.com/shmileee/notch-assistant/blob/c218d0d800affe8a6c810428887f776cc2f55eb5/Cargo.toml#L8-L11).
-> The video is the repository's own demo: the real app in its demo mode,
-> on mock data with made-up names, recorded while a script moves the
-> pointer.
+> The video comes from the repository. It shows the real app running in
+> demo mode with mock data and made-up names. A script moves the pointer.
 
 ## The app
 
-Hover the notch and the panel springs open; move away and it closes.
-Here it is on a short tour, ending in Settings:
+Hover over the notch and the panel springs open. Move the pointer away and it
+closes. Here's a quick tour that ends in Settings.
 
 <figure class="media-figure media-figure-wide wide">
   <div class="media-frame media-frame-dark">
@@ -50,20 +49,21 @@ Here it is on a short tour, ending in Settings:
       controls
       playsinline
       preload="metadata"
-      aria-label="Recording: a small black island at the top of a purple gradient springs open into a panel showing who is on call, switches to two open incidents and back, closes when the pointer leaves, opens again, and its gear button opens a Settings window where a key is pasted and saved, after which the panel says Live"
+      aria-label="A small black panel at the top of a purple gradient springs open to show who's on call. It switches to two open incidents and back, closes when the pointer leaves, then reopens. Clicking the gear opens Settings. After a key is pasted and saved, the panel reads Live."
     ></video>
   </div>
-  <figcaption>Hover, switch tabs, move away, then ⚙ to Settings: a made-up key is saved, the connection test passes, and the panel goes Live.</figcaption>
+  <figcaption>Hover over the notch, switch tabs, move away, then reopen the panel and click ⚙ to open Settings. Once the app saves a made-up key, the connection test passes and the panel switches to Live.</figcaption>
 </figure>
 
-The On-call tab shows who is primary and secondary, how much of my shift
-is left, and five weeks of the rotation; the Incidents tab lists the
-team's open incidents. On a display without a notch, the panel sits in
-the middle of the menu bar instead. The ⚙ button opens Settings, where
-the FireHydrant API key (kept in the Keychain), the team and my name on
-the schedule go; saving tests the connection, and the top bar switches
-from "Mock data" to "Live". It refreshes every five minutes. It's a small
-experiment rather than a pager, and it installs with Homebrew:
+The On-call tab shows who's on primary and secondary duty, how much of my
+shift is left, and five weeks of the rotation. The Incidents tab lists the
+team's open incidents. On a display without a notch, the panel sits in the
+middle of the menu bar. The ⚙ button opens Settings, where I enter my
+FireHydrant API key, my team, and my name as it appears on the schedule. The
+app stores the key in Keychain. When I save the settings, the app tests the
+connection and the top bar switches from "Mock data" to "Live" if the test
+passes. The app refreshes every five minutes. It's a small experiment, so I
+wouldn't rely on it as a pager. You can install the app with Homebrew.
 
 ```bash
 brew install --cask shmileee/tap/notch-assistant
@@ -73,9 +73,9 @@ brew install --cask shmileee/tap/notch-assistant
 
 A Rune app is a view function: given the app's state, it returns a tree
 of elements. Handlers change the state, the view runs again, and Rune
-animates the difference. For the panel, that means the whole open and
-close animation is one keyed element with two possible sizes and a
-spring:
+animates the difference. For the panel's entire opening and closing
+animation, all I needed was one keyed element with two possible sizes and a
+spring.
 
 ```rust title="src/view.rs"
 let shape = if open {
@@ -91,36 +91,34 @@ let island = shape.key("island").hit().fill(BLACK)
     .child(body);
 ```
 
-The rest of the motion, including what happens when a hover interrupts
-it halfway, is Rune's job. Putting the panel above the menu bar was just
-as short: Rune has _overlays_, surfaces that sit above every app without
-taking keyboard focus, and a handful of options put this one on the
-display under the pointer, move it to the next display when the pointer
-does, and let clicks through everywhere except on the panel itself.
+Rune handles the rest of the animation, even if a hover interrupts it halfway
+through. Putting the panel above the menu bar took just a few lines. Rune has
+_overlays_, surfaces that sit above every app without taking keyboard focus.
+A handful of options let the panel follow the pointer from one display to the
+next and let clicks through everywhere except on the panel itself.
 
 Rune's README tells you to give your agent the repository and have it
 "check its own work headlessly by rendering PNGs and inspecting the
-element tree", and the app is set up for that. It has named scenes with
-the clock pinned, and any of them renders to a PNG without a window,
-which is where the screenshots in its README come from:
+element tree", and the app is set up for that. It has named scenes with the
+clock fixed at a specific time. You can render any of them to a PNG without
+opening a window. That's how the app's README screenshots were made.
 
 ```bash
 cargo run -- --scene open --snap snaps/open.png
 ```
 
-The same tooling can play a script of timed pointer events against a
-scene and write a video. Rune was easy to work with, and it's fast:
-rendering a 12.6-second scripted tour that way took 6.1 seconds for 757
-frames on an Apple-silicon Mac, and the median frame took a third of a
-millisecond of CPU.
+The same tools can replay a script of timed pointer events in a scene and
+record a video. Rune was easy to work with, and it's fast. On a Mac with
+Apple silicon, rendering all 757 frames of a 12.6-second scripted tour took
+6.1 seconds. Median CPU time per frame was a third of a millisecond.
 
 Rune is pre-release, though, and it shows in small ways. Its README asks
-you to "Pin a rev of `dev`", which the app does. It drops quit requests
-made from an overlay, so the panel's × button did nothing at first,
-until the quit went through the Settings window instead. And a headless
+you to "Pin a rev of `dev`", which the app does. Rune drops quit requests
+from overlays, so the panel's × button did nothing until I routed the
+request through the Settings window. And a headless
 render has no notch: it draws every pixel, including the ones the
-hardware hides, so text that slid under the notch only showed up as
-missing on the MacBook itself.
+hardware hides, so I only noticed the missing text under
+the notch on the MacBook itself.
 
 ## How it compares
 
@@ -132,16 +130,16 @@ the project's own:
 | --- | --- | --- |
 | [egui](https://github.com/emilk/egui) | "an easy-to-use immediate mode GUI" | wgpu or glow |
 | [iced](https://github.com/iced-rs/iced) | "inspired by Elm" | wgpu, or tiny-skia in software |
-| [Slint](https://github.com/slint-ui/slint) | a "declarative GUI toolkit" with its own markup language | femtovg, Skia or software |
+| [Slint](https://github.com/slint-ui/slint) | a "declarative GUI toolkit" with its own markup language | femtovg, Skia, or software |
 | [GPUI](https://www.gpui.rs/) | "hybrid immediate and retained mode" | the GPU |
 | [Tauri](https://github.com/tauri-apps/tauri) | apps "with a web frontend" | the system webview |
 | Rune | "its own renderer, text, layout and springs" | its own renderer, on Metal or wgpu |
 
-As far as I can tell, Rune's view function puts it closest to iced, and
-like GPUI it is GPU-accelerated. What stands out is how central running
-without a window is: headless rendering, scripted input and an
-inspectable element tree are the second line of its README. For an app
-that was mostly written by an agent, that's a good fit.
+As far as I can tell, Rune's view function puts it closest to iced. Like
+GPUI, Rune is GPU-accelerated. What stands out is how much emphasis Rune puts
+on running without a window. The second line of its README mentions headless
+rendering, scripted input, and an inspectable element tree. For an app mostly
+written by an agent, that's a good fit.
 
 ## Where to from here?
 
@@ -150,6 +148,6 @@ what Rune is like: easy to pick up, quick to render, and built with
 coding agents in mind. Rune is young and moving fast, so
 I'd pin a revision and expect things to change.
 
-If you want to try either, the app's
+If you want to try either project, the app's
 [repository](https://github.com/shmileee/notch-assistant) has the source,
 and Rune's README suggests starting from its `examples/hello`.

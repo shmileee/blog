@@ -1,17 +1,17 @@
 ---
 title: Shallow clones and registries for Terraform monorepo modules
-description: Each Git module source in a Terraform monorepo clones the whole repository; registries need not.
+description: Terraform clones the entire monorepo for each distinct Git package address. A registry can serve just the requested module.
 date: 2026-11-18 09:00:00
 categories:
   - terraform
   - atlantis
 ---
 
-Terraform modules have to come from somewhere, and in a monorepo the most
-natural somewhere is the monorepo itself. The modules live in a `modules/`
-directory alongside the _stacks_ that use them, each stack being a directory
-that Terraform plans and applies on its own. Each stack pins every module it
-calls to a Git tag of that same repository:
+Terraform modules have to come from somewhere, and in a monorepo the natural
+place to keep them is the monorepo itself. The modules live in a `modules/`
+directory alongside the _stacks_ that use them. Each stack is a directory
+that Terraform plans and applies independently. It pins each module it calls
+to a Git tag in that same repository.
 
 ```hcl
 module "orders_db" {
@@ -23,29 +23,29 @@ module "orders_db" {
 That arrangement has a lot going for it: a module and its callers can change
 together in a single pull request, each stack can move to a new module version
 on its own schedule, and there is no second repository to look after. What is
-less obvious is what Terraform has to do to honor that `source` argument, and
-how the cost of doing so grows with the repository. This post follows a
-module source address down to the `git clone` it turns into, measures that
-cost for a monorepo of more than 500 stacks, and projects where it is
-heading. The monorepo is planned by [Atlantis](https://www.runatlantis.io/),
-which runs `terraform plan` on every pull request. Then the post looks at two
-ways to reduce that cost: shallow clones, which fetch only the tagged commit
-and need one argument added to each source, and an internal module registry,
-which is more work but changes what gets downloaded in the first place.
+less obvious is how Terraform handles that `source` argument and how much
+more it costs as the repository grows. I'll trace a module source address to
+the `git clone` command it triggers, measure the cost in a monorepo with more
+than 500 stacks, and project how that cost will change.
+[Atlantis](https://www.runatlantis.io/) runs `terraform plan` on every pull
+request in this monorepo. Then we'll look at two ways to reduce the cost.
+Shallow clones fetch only the tagged commit and require just one extra
+argument per source. An internal module registry takes more work but changes
+what Terraform downloads in the first place.
 
 > [!NOTE] Where the numbers come from
 >
 > The measurements come from a production monorepo I work on. Figures are
 > rounded, and names in the snippets are placeholders. An AI coding agent,
-> Claude, ran the benchmarks, the analysis and the demo at my request, with
+> Claude, ran the benchmarks, the analysis, and the demo at my request, with
 > [Terraform 1.15.8](https://github.com/hashicorp/terraform/tree/v1.15.8) and
 > [go-getter v1.8.6](https://github.com/hashicorp/go-getter/tree/v1.8.6) on a
-> laptop with about 1 MB/s to GitHub.
+> laptop with a connection to GitHub of about 1 MB/s.
 
 <dl class="surface-grid">
   <div>
     <dt>About 12 hours a month</dt>
-    <dd>Spent cloning the whole repository for modules, at laptop speed (about 1 MB/s): about 40 GB a month, averaged over six months of real plans, and growing with the repository.</dd>
+    <dd>Full clones averaged about 40 GB a month over six months of real plans. The time estimate assumes the laptop's connection speed (about 1 MB/s).</dd>
   </div>
   <div>
     <dt>About 3 hours with shallow clones</dt>
@@ -53,7 +53,7 @@ which is more work but changes what gets downloaded in the first place.
   </div>
   <div>
     <dt>Minutes with a registry</dt>
-    <dd>A registry can serve each module as a small archive, an estimated second or so to fetch, or 9 to 15 minutes a month. Projected, not yet measured.</dd>
+    <dd>A registry could serve each module as a small archive. I estimate about a second per fetch, or 9 to 15 minutes a month. We haven't measured this in production.</dd>
   </div>
 </dl>
 
@@ -67,14 +67,14 @@ a particular revision or an archive file at a URL. The path after the `//` is
 a location inside that package, telling Terraform where to find the module
 once the package is on disk.
 
-Terraform never downloads "a module". It downloads a package and then looks
-inside it, so for a Git source, asking for `modules/db` at `db-v1.1.0` really
-means asking for the entire `infra` repository at that tag.
+Terraform downloads the package and then looks inside it for the module. So
+when you ask for `modules/db` at `db-v1.1.0` from a Git source, you're really
+asking for the entire `infra` repository at that tag.
 
 The download itself is handled by go-getter, the library Terraform uses to
 fetch module packages, and for Git sources go-getter makes no attempt to be
 economical. Unless the source address includes a `depth` argument, it runs a
-plain `git clone` of the remote, with every branch, every tag and every
+plain `git clone` of the remote, with every branch, every tag, and every
 commit, and only then checks out the requested tag. The default is right
 there in
 [`get_git.go`](https://github.com/hashicorp/go-getter/blob/d23bff48fb87c956bb507a03d35a63ee45470e34/get_git.go#L66-L86):
@@ -91,12 +91,12 @@ next.
 
 ## Seeing it on a small scale
 
-It's easier to get a feel for this with something small, so here is a
-throwaway repository built to show the effect: two tiny modules, 125 commits,
-and an 18 MB file that was committed once and later replaced with a different
-one. One stack calls both modules, each at its own tag, through `file://`
-Git sources, because Git ignores `--depth` for plain local paths and that
-will matter in a moment. `<dir>` stands for the demo's directory:
+Here's a small throwaway repository that shows the effect. It has two tiny
+modules, 125 commits, and an 18 MB file that was committed once and later
+replaced with a different one. One stack calls both modules, each at its own
+tag, through `file://` Git sources. Git ignores `--depth` for plain local
+paths, and that will matter in a moment. `<dir>` stands for the demo
+directory.
 
 ```hcl title="stacks/full/main.tf"
 module "orders_db" {
@@ -123,19 +123,18 @@ $ du -sh .terraform/modules
  86M	.terraform/modules
 ```
 
-Notice where each module ended up: `.terraform/modules/orders_db/modules/db`.
-The directory `orders_db` is a complete clone of the repository, history and
-all, and the module Terraform actually wanted is one small directory inside
-it. The two modules amount to a few hundred bytes of HCL, and they arrived
-inside 86 MB of clones, about 70 MB of it Git history, because both versions
-of that large file are still in the history even though only one of them is
-in the tree.
+Look at where the database module ended up in
+`.terraform/modules/orders_db/modules/db`. The `orders_db` directory is a
+complete clone of the repository, history and all. The module Terraform
+wanted is one small directory inside it. Fetching a few hundred bytes of HCL
+for the two modules took 86 MB of clones. About 70 MB of that was Git
+history, which still contains both versions of the large file even though
+only one is in the tree.
 
 ## How often Atlantis pays for it
 
-A single clone of a single repository isn't much to worry about. What makes it
-add up is how often it happens, and in a repository planned by Atlantis that
-is quite often.
+One clone of a single repository isn't much to worry about. What adds up is
+how often Atlantis has to do it.
 
 Atlantis plans each pull request in its own working directory and keeps that
 directory from one plan to the next, including `.terraform/`, where
@@ -147,31 +146,31 @@ plan a _cold init_. (If the stacks' dependency lock files,
 -upgrade`, which reinstalls every module, and then every plan is a cold
 init. The numbers below assume Atlantis doesn't do that.)
 
-The repository in question has about 550 stacks, and about 300 of them call
-its own modules through Git sources. A full clone is about 80 MB. Over six
-months, about 70 people opened pull requests against it, and with bot
-updates that came to around 160 pull requests in a typical month. Atlantis
-posts every plan as a comment on its pull request, which makes those
-comments a convenient record. Leaving out one unusually large pull request,
-they add up to about 600 plan runs and 1,450 stack inits a month. About 560
-of those inits were cold. Some needed no clone at all, because their stack
-calls no Git modules, and others needed one for each tag their stack pins;
-together they cloned the repository about 580 times.
+The repository has about 550 stacks, and about 300 of them use Git sources to
+call modules from the same repository. A full clone is about 80 MB. Over six
+months, about 70 people opened pull requests. Including bot updates, that
+came to around 160 pull requests in a typical month. Atlantis posts every
+plan as a comment on its pull request, so the comments give us a convenient
+record. Excluding one unusually large pull request, the comments show about
+600 plan runs and 1,450 stack inits a month. About 560 of those inits were
+cold. Some stacks used no Git modules and needed no clone at all. Others
+needed a clone for each tag they pinned. Together, they cloned the repository
+about 580 times.
 
-That works out to about 40 GB of Git data a month, spent entirely on fetching
-modules. To turn that into time, 18 of the `git clone` commands that go-getter
-runs, from small shallow clones up to the full repository, were timed on the
-laptop. A straight line fits them reasonably well, at about 3.5 seconds per
-clone plus about a second per megabyte, which puts a full clone of today's
-repository at around 80 seconds. Costing each month at the size the
-repository had then, a month of cold inits averages about 12 hours of
-cloning. Over half a year that is about 240 GB and 73 hours.
+That works out to about 40 GB of Git data a month just to fetch modules. To
+estimate the time involved, we timed 18 of the `git clone` commands that
+go-getter runs on the laptop, from small shallow clones to full clones of the
+repository. A straight line fits the measurements reasonably well at about
+3.5 seconds per clone plus about a second per megabyte. That puts a full
+clone of today's repository at around 80 seconds. Using the repository's size
+in each of the six months, we get an average of about 12 hours of cloning per
+month for cold inits. Over half a year, that's about 240 GB and 73 hours.
 
-Every hour figure in this post is at the laptop's speed. The Atlantis server
-very likely has a faster connection, so its hours will be fewer. The bytes,
-though, are the same wherever they're downloaded, and so is the shape of the
-problem: each person waiting on a cold init is waiting for the whole repository,
-once per tag.
+All the time estimates in this post assume the laptop's connection speed. The
+Atlantis server likely has a faster connection, so cloning should take less
+time there. The number of bytes stays the same, though. Anyone waiting on a
+cold init still has to wait for the entire repository to download once per
+tag.
 
 ## Shallow clones
 
@@ -197,17 +196,17 @@ once in the checkout. A shallow clone still downloads the whole tree at the
 tag: not just the module you asked for, but every other module and every
 stack in the repository as they were at that commit.
 
-In the real repository that tree is about 31 MB at a recent tag, most of it
+In the real repository, that tree is about 31 MB at a recent tag, most of it
 images. Replaying the same six months of plans with `depth=1`
 on every source gives about 9 GB and 3 hours a month, or 55 GB and 19 hours
 over half a year. The modules Terraform installs are identical either way;
 only the history is missing.
 
-The ref has to be a tag or a branch rather than a commit, because go-getter
-passes it to `git clone --branch`, which doesn't accept commit IDs. And
-because every source string changes, every stack reinstalls its modules and
-gets planned once, so it's kinder to Atlantis, and to reviewers, to roll it
-out a group of stacks at a time.
+The ref has to be a tag or a branch because go-getter passes it to
+`git clone --branch`, which doesn't accept commit IDs. Changing every source
+string means every stack has to reinstall its modules and run through a plan
+once. To make that easier on Atlantis and on reviewers, roll out the change
+one group of stacks at a time.
 
 Shallow clones are worth doing on their own. But they reduce the cost
 without changing its shape: every module fetch still downloads the repository
@@ -279,19 +278,18 @@ $ du -sh .terraform/modules
 Each module now lands directly in its own directory, with no `modules/db`
 path inside a clone and no `.git` directory anywhere.
 
-Those archives are small. Built for every tag the real stacks used over the
-six months, they come out at a median of about 6 KB. There is no registry in
-front of this repository to time, so the fetch itself was estimated from the
-same mechanism: downloading a small public module as an HTTPS archive took
-about a second end to end with `terraform get`, and the two registry lookups
-Terraform makes for each module took about 0.2 to 0.5 seconds between them
-against the public registry.
-Put next to the clones, the difference is hard to miss:
+Those archives are small. Across all the tags the real stacks used over the
+six months, the median archive size was about 6 KB. This repository doesn't
+have a registry we can benchmark directly, so the estimate uses a public
+module as a proxy. Downloading a small public module as an HTTPS archive with
+`terraform get` took about a second from start to finish. Terraform's two
+lookups per module took a combined 0.2 to 0.5 seconds against the public
+registry. Here's how those estimates compare with the clone times.
 
 <figure class="concept-diagram" data-concept-diagram>
   <div class="diagram-exhibit" data-exhibit>
     <div class="diagram-exhibit-label">TIME SPENT FETCHING MODULES</div>
-<svg viewBox="0 0 680 304" role="img" aria-label="Time spent fetching modules, full clone against shallow clone against a registry archive. One module fetch: full clone 77 s; shallow clone 32 s, recent tag; registry archive about 1 s, estimated. A month of plans, six-month average: full clone 12 hours; shallow clone 3 hours; registry archive 9 to 15 min, projected. Clone times measured on a laptop at about 1 MB/s; the registry fetch is estimated from a public archive download and registry lookups, and the registry month is a projection.">
+<svg viewBox="0 0 680 304" role="img" aria-label="Time spent fetching modules with a full clone, a shallow clone, or a registry archive. One module fetch: full clone 77 s; shallow clone 32 s, recent tag; registry archive about 1 s, estimated. A month of plans, six-month average: full clone 12 hours; shallow clone 3 hours; registry archive 9 to 15 min, projected. Clone times were measured on a laptop at about 1 MB/s. The registry estimates use a public archive download and registry lookups.">
   <text x="150.0" y="22.0" font-family="var(--font-mono)" font-size="12" fill="var(--color-text-muted)" text-anchor="start" font-weight="600">ONE MODULE FETCH</text>
   <line x1="150.0" y1="34.0" x2="150.0" y2="118.0" stroke="var(--color-border)" stroke-width="1" />
   <line x1="150.0" y1="118.0" x2="150.0" y2="123.0" stroke="var(--color-border)" stroke-width="1" />
@@ -336,12 +334,12 @@ Put next to the clones, the difference is hard to miss:
   <text x="166.1" y="256.0" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)" text-anchor="start">9 to 15 min, projected</text>
 </svg>
   </div>
-  <figcaption class="exhibit-caption">One-fetch times are medians of three runs on a laptop at about 1 MB/s. The shallow clone is of a recent tag; the month uses each stack's own tags, many of them older and smaller. The registry fetch is estimated from a public archive download plus both registry lookups, and its month is about 580 fetches at that rate.</figcaption>
+  <figcaption class="exhibit-caption">Times for a single fetch are medians of three runs on a laptop at about 1 MB/s. The shallow clone uses a recent tag. The monthly calculation uses each stack's own tags, many of which point to older, smaller trees. The registry estimate combines one public archive download with both registry lookups and assumes about 580 fetches a month.</figcaption>
 </figure>
 
-A cold init that needs one module becomes a handful of small HTTPS requests
-instead of a minute or so of cloning, and a month of them takes nine to
-fifteen minutes instead of hours.
+With a registry, a cold init for one module would take a handful of small
+HTTPS requests instead of a minute or so of cloning. A month's worth of
+fetches would take nine to fifteen minutes instead of hours.
 
 ## Looking a year ahead
 
@@ -360,7 +358,7 @@ as long as the file stays in the tree:
 
 <figure class="concept-diagram" data-concept-diagram>
   <div class="diagram-exhibit" data-exhibit>
-    <div class="diagram-exhibit-label">HOW BIG A CLONE IS, OVER TIME</div>
+    <div class="diagram-exhibit-label">CLONE SIZE OVER TIME</div>
 <svg viewBox="0 0 680 300" role="img" aria-label="Size of a full clone and of a shallow clone of the main branch, measured every six months from 2021 to today, rounded to whole megabytes, and projected for a year at the average growth since late 2024. Full clone: under 1 MB in 2021, 11 MB in mid-2024, 78 MB today, about 100 MB in a year. Shallow clone: 31 MB today, about 35 MB in a year. The steps are large binary files being committed.">
   <line x1="56.0" y1="266.0" x2="560.0" y2="266.0" stroke="var(--color-border)" stroke-width="1" />
   <text x="48.0" y="270.0" font-family="var(--font-mono)" font-size="12" fill="var(--color-text-muted)" text-anchor="end">0</text>
@@ -425,11 +423,11 @@ as long as the file stays in the tree:
   <line x1="216.0" y1="14.0" x2="238.0" y2="14.0" stroke="var(--color-accent)" stroke-width="2.5" /><text x="246.0" y="18.0" font-family="var(--font-body)" font-size="13" fill="var(--color-text)" text-anchor="start">shallow clone of the latest commit</text>
 </svg>
   </div>
-  <figcaption class="exhibit-caption">Measured every six months from the repository's history, rounded to the nearest MB; dashed lines continue the average growth since late 2024 for one more year.</figcaption>
+  <figcaption class="exhibit-caption">Clone sizes were measured every six months using the repository's history and rounded to the nearest MB. Dashed lines project one more year of growth at the average rate since late 2024.</figcaption>
 </figure>
 
-Since late 2024 a full clone has grown by about 1.7 MB a month on average,
-steps included. If that continues, it reaches about 100 MB a year from now,
+Since late 2024, a full clone has grown by about 1.7 MB a month on average,
+steps included. If that continues, it will reach about 100 MB a year from now,
 or anywhere from about 90 to 105 MB if the average is taken over a longer or
 shorter stretch of history. Feeding that growth into the same timing line,
 with plan activity held at the six-month average, gives a forecast for the
@@ -468,24 +466,23 @@ time spent cloning:
   <line x1="346.0" y1="14.0" x2="368.0" y2="14.0" stroke="var(--color-text)" stroke-width="2.5" /><text x="376.0" y="18.0" font-family="var(--font-body)" font-size="13" fill="var(--color-text)" text-anchor="start">registry</text>
 </svg>
   </div>
-  <figcaption class="exhibit-caption">At laptop speed, with plan activity held at the six-month average. The shallow-clone band runs from every stack staying on its current tags to every stack on the newest tag.</figcaption>
+  <figcaption class="exhibit-caption">The projection assumes the laptop's connection speed and the average plan activity over the past six months. The lower edge of the shallow-clone band assumes every stack keeps its current tags. The upper edge assumes every stack moves to the newest tag.</figcaption>
 </figure>
 
 At today's repository size, a month of cold inits costs about 14 hours of full
 clones, a little more than the six-month average because the repository is
-bigger now than it was in the spring. A year from now it would be about 17
+bigger now than it was in the spring. A year from now, it would be about 17
 hours a month, and the year in between would add up to roughly 185 hours.
 
-Shallow clones get a band rather than a line, because their cost depends on
-which tags the stacks pin, and a tag never changes. Many stacks still pin
-older tags, whose trees are small, so the average shallow clone today is
-about 16 MB and a month costs about 3 hours. A stack that stays where it is
-costs the same next year; that's the bottom of the band. A stack that moves
-to a newer tag, which is the whole point of releasing modules, inherits the
-larger tree, and if every stack were on the newest tag a month would cost
-about 6 hours; that's the top. Over the coming year, shallow clones land
-somewhere between about 40 and 75 hours, depending on how quickly stacks
-move.
+The chart shows a band for shallow clones because the cost depends on which
+tags the stacks pin. Many stacks still pin older tags with smaller trees, so
+the average shallow clone today is about 16 MB. That's about 3 hours of
+cloning a month. If every stack keeps its current tags, the cost stays the
+same next year. That's the bottom of the band. If every stack moves to the
+newest tag, each clone includes the larger tree and the monthly cost rises to
+about 6 hours. That's the top of the band. Over the coming year, shallow
+clones would take about 40 to 75 hours, depending on how quickly the stacks
+move to newer tags.
 
 The registry line stays flat by construction, because a module archive
 contains one module and doesn't grow when the rest of the repository does.
@@ -499,14 +496,13 @@ option is heading.
 
 ## What a registry asks of you
 
-None of this makes a registry free. Every module version has to be published, so
-the release process that cuts module tags today needs an upload step as well,
-and that step has to be reliable, because a stack can't use a version that was
-tagged but never uploaded. Modules also have to be able to stand on their own. A
-module that calls a sibling module with `source = "../secret"` works from a Git
-clone, because the sibling happens to be on disk next to it, but an archive
-contains only the one module, and Terraform stops with "Local module path
-escapes module package". Those calls have to become registry sources too.
+Running a registry takes work. The release process that creates module tags
+needs a reliable upload step because a stack can't use a version that was
+tagged but never uploaded. Modules also have to stand on their own. A module
+that calls a sibling module with `source = "../secret"` works in a Git clone
+because the sibling is right next to it on disk. A registry archive contains
+only one module, so Terraform stops with the error "Local module path escapes
+module package". Those calls have to use registry sources too.
 
 There is also a new piece of infrastructure in the path of every plan. If
 the registry requires authentication, Terraform and tools such as Renovate
@@ -515,26 +511,23 @@ today when GitHub can't be reached. Those are real costs, but they are the
 ordinary costs of running any internal service, and they don't grow with the
 repository.
 
-Finally, the registry numbers in this post are projections. None of this
-repository's modules has been served from a registry. The minutes above come
-from fetch times estimated with a public archive and public registry lookups,
-multiplied by the number of fetches replayed from six months of plans, not
-from a migration that has actually happened.
+Finally, the registry numbers in this post are projections. This repository
+hasn't served any of its modules through a registry. To estimate the time, we
+multiplied the fetch time for a public archive, including the registry
+lookups, by the number of fetches we replayed from six months of plans.
 
 ## Where to from here?
 
 The root of all this is a small detail in how Terraform treats module
 sources: it downloads packages, not modules, and for a Git source the package
-is the whole repository. In a small repository that detail never matters. In
-a busy monorepo of a few hundred stacks it adds up to tens of gigabytes a
+is the whole repository. In a small repository, that detail never matters. In
+a busy monorepo with a few hundred stacks, it adds up to tens of gigabytes a
 month, which at laptop speed is hours of cloning. And because Git keeps
 everything it has ever been given, that number only goes one way.
 
-Shallow clones need one argument added to each source, take away between half
-and three quarters of the cost, and are cheap enough to do first. But they still
-download the repository's tree, so what they leave behind grows with that tree
-and rises as stacks move to newer tags. An internal registry that serves each
-module as its own archive changes what a package is, and with it the cost of a
-cold init, from a clone of everything to a download of just the module that was
-asked for. For a monorepo that expects to keep growing, I think that's the
-better place to end up.
+Shallow clones require just one extra argument per source and cut the cost by
+half to three-quarters. I'd start there. They still download the repository's
+entire tree at the requested tag, so the cost rises as the tree grows and
+stacks move to newer tags. An internal registry can package each module as
+its own archive. That way, a cold init downloads only the requested module.
+For a monorepo that keeps growing, I think that's the better place to end up.

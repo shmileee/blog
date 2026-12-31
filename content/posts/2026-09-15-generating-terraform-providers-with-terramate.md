@@ -7,22 +7,22 @@ categories:
   - terramate
 ---
 
-In a repository of many root modules, provider configuration is the file most
-likely to be copied from the stack next door. It holds the version
-constraints, a `provider` block with its region and credentials, and an alias
-for each extra account. Here a stack declares only which providers it needs,
-and one generator renders the rest.
+In a repository with many root modules, the provider configuration file is
+the one you’re most likely to copy from the stack next door. It holds the
+version constraints, a `provider` block with its region and credentials, and
+an alias for each extra account. Here, a stack declares only which providers
+it needs, and one generator renders the rest.
 
 > [!NOTE] Series and versions
 >
 > Second post in a series on Terraform and Terramate.
 >
-> - Layout: `stacks/aws/<account>/<region>/<stack>`, with globals inherited
->   downward, from
+> - Layout: `stacks/aws/<account>/<region>/<stack>`. Stacks inherit globals
+>   from parent directories, as described in
 >   [the first post](/blog/posts/structuring-a-terraform-monorepo-with-terramate/).
 > - Credentials: [a data-only module](/blog/posts/one-terraform-module-for-provider-credentials/),
 >   described in its own note.
-> - Versions: Terramate 0.17.3 and Terraform 1.15.8; account names, profiles
+> - Versions: Terramate 0.17.3 and Terraform 1.15.8. Account names, profiles,
 >   and secret paths are placeholders.
 
 ## The provider boilerplate problem
@@ -32,17 +32,17 @@ right. The cost shows up on every change that crosses stacks. Moving the AWS
 provider from `~> 5.0` to `~> 6.0` is one edit per root module. A stack that
 was copied before the change keeps the old constraint until somebody notices.
 
-The obvious fixes do not hold. Provider configuration belongs to the root
-module. A reusable module may declare `required_providers`, but a module that
-carries its own `provider` block [cannot be
+The obvious fixes fall short. Provider configuration belongs to the root
+module. A reusable module may declare `required_providers`, but a module
+that carries its own `provider` block [cannot be
 called](https://developer.hashicorp.com/terraform/language/modules/develop/providers)
-with `count`, `for_each` or `depends_on`. That rules out pushing the
+with `count`, `for_each`, or `depends_on`. That rules out pushing the
 configuration down into a shared module.
 
 Symlinking one `providers.tf` into every stack fails for a different reason.
-The file is never identical, because the region, the AWS profile and the set
-of aliases differ per stack. Templating it with a script works. But then the
-repository owns a template engine, and the drift problem moves into it.
+The region, AWS profile, and set of aliases vary from stack to stack.
+Templating the file with a script works, but then you have a template engine
+to maintain and a new place for drift to creep in.
 
 What is missing is a declaration: each stack states which providers it needs,
 and something else renders the HCL. That is what Terramate’s
@@ -51,13 +51,13 @@ and something else renders the HCL. That is what Terramate’s
 ## Declaring providers as globals
 
 [Part one](/blog/posts/structuring-a-terraform-monorepo-with-terramate/)
-covers how
+explains how stacks inherit
 [globals](https://terramate.io/docs/cli/code-generation/variables/globals)
-inherit down a directory tree. The other half of the feature is that a
-[labelled](https://terramate.io/docs/cli/code-generation/variables/globals#labeled-globals)
-`globals` block adds one key to a map. So the providers a stack sees are
-assembled from every level above it, and where a file sits decides which
-stacks see its entry:
+from parent directories. The other piece is that a
+[labeled](https://terramate.io/docs/cli/code-generation/variables/globals#labeled-globals)
+`globals` block adds one key to a map. Each stack collects provider
+declarations from every level above it. Where you put a file determines
+which stacks see its entry.
 
 ```text
 stacks/
@@ -86,9 +86,9 @@ globals "terraform" "providers" "aws" {
 }
 ```
 
-A stack adds only what is specific to it. Here the `acm` stack needs a second
-AWS provider pointed at a shared-services account, which it declares as the
-labelled key `aws.shared-services`:
+A stack adds only what is specific to it. Here, the `acm` stack needs a
+second AWS provider for a shared-services account. It declares the alias
+under the key `aws.shared-services`.
 
 ```hcl title="stacks/aws/acme-development/eu-west-1/acm/stack.tm.hcl"
 globals "terraform" "providers" "aws.shared-services" {
@@ -106,7 +106,7 @@ Three files, three levels, one map:
 
 <figure class="concept-diagram wide" data-concept-diagram>
   <div class="diagram-exhibit" data-exhibit>
-    <svg viewBox="0 0 640 232" role="img" aria-label="Three files at three levels of the tree. account.tm.hcl supplies aws_config_profile and account_id; below it, region.tm.hcl supplies region_name and declares the aws provider; below that, acm/stack.tm.hcl declares the aws.shared-services alias. Arrows from the region and stack files lead into one map, global.terraform.providers as the acm stack sees it, holding the keys aws and aws.shared-services.">
+    <svg viewBox="0 0 640 232" role="img" aria-label="Three files at three levels of the tree. account.tm.hcl supplies aws_config_profile and account_id. Below it, region.tm.hcl supplies region_name and declares the AWS provider. Below that, acm/stack.tm.hcl declares the aws.shared-services alias. Arrows from the region and stack files point to the global.terraform.providers map. The acm stack sees two keys in this map, aws and aws.shared-services.">
       <defs>
         <marker id="prov-arrow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
           <path d="M0 0 L10 5 L0 10 z" fill="var(--color-border)" />
@@ -134,19 +134,18 @@ Three files, three levels, one map:
       <text x="402" y="162" font-family="var(--font-mono)" font-size="12" fill="var(--color-accent)">aws.shared-services</text>
     </svg>
   </div>
-  <figcaption class="exhibit-caption">Each level declares what it knows; a stack sees the union of everything above it.</figcaption>
+  <figcaption class="exhibit-caption">Each level declares what it knows. A stack sees the union of everything above it.</figcaption>
 </figure>
 
 ## Generating the provider blocks
 
-The generator is a single `generate_hcl` block in `stacks/imports`, imported
-by the root of each subtree. It has two inputs: the map above, and a map of
-credential references covered in the next section. It renders five kinds of
-block from them:
+The root of each subtree imports a single `generate_hcl` block from
+`stacks/imports`. This generator takes the map above and a map of credential
+references covered in the next section. It generates five kinds of blocks.
 
 <figure class="concept-diagram wide" data-concept-diagram>
   <div class="diagram-exhibit" data-exhibit>
-    <svg viewBox="0 0 640 292" role="img" aria-label="Two inputs, the map global.terraform.providers with a key per provider or alias, and let.credentials with references kept as strings, enter one generate_hcl block. It emits five kinds of block: required_providers from the keys without a dot; a provider block per such key with the config from its declaration; an aliased provider block per key with a dot; a module block, providers_credentials, for the providers that need a credential; and provider blocks such as firehydrant whose API key comes from that module.">
+    <svg viewBox="0 0 640 292" role="img" aria-label="One generate_hcl block takes global.terraform.providers, with a key per provider or alias, and let.credentials, with references stored as strings. Each key without a dot contributes a required_providers entry and a provider block with its declared configuration. Each key with a dot produces an aliased provider block. For providers that need credentials, the generator also creates a providers_credentials module block and provider blocks that reference its outputs, such as the FireHydrant API key.">
       <defs>
         <marker id="prov-arrow-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
           <path d="M0 0 L10 5 L0 10 z" fill="var(--color-border)" />
@@ -186,10 +185,10 @@ block from them:
       <text x="378" y="267" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">API key from the module above</text>
     </svg>
   </div>
-  <figcaption class="exhibit-caption">One generator, two inputs, five kinds of output; the module block’s outputs feed the provider blocks that need a token.</figcaption>
+  <figcaption class="exhibit-caption">One generator, two inputs, five kinds of output. Provider blocks that need a token get it from the module’s outputs.</figcaption>
 </figure>
 
-Terraform allows [one version constraint per provider](https://developer.hashicorp.com/terraform/language/providers/requirements) across the whole configuration. So an alias must produce a `provider` block and no `required_providers` entry. Keeping the alias in the key, `aws.shared-services`, is how the generator’s [`lets`](https://terramate.io/docs/cli/code-generation/variables/lets), its local values, tell the two apart. Functions prefixed `tm_` are Terraform’s functions, run by Terramate at generation time:
+Terraform allows [one version constraint per provider](https://developer.hashicorp.com/terraform/language/providers/requirements) across the whole configuration. An alias therefore needs a `provider` block but no separate `required_providers` entry. Including the alias in the key, as in `aws.shared-services`, lets the generator distinguish aliases from base providers when it builds the maps in its [`lets`](https://terramate.io/docs/cli/code-generation/variables/lets) block. Terramate runs the Terraform functions prefixed with `tm_` at generation time.
 
 ```hcl
 lets {
@@ -215,7 +214,7 @@ lets {
 ```
 
 The `content` block renders the maps with
-[`tm_dynamic`](https://terramate.io/docs/cli/code-generation/generate-hcl#the-tm-dynamic-block):
+[`tm_dynamic`](https://terramate.io/docs/cli/code-generation/generate-hcl#the-tm-dynamic-block).
 The first map becomes a `required_providers` block. The second becomes one
 `provider` block per entry, each carrying its own `config` merged with the
 credential references covered in the next section. Inside a `tm_dynamic`, the
@@ -318,8 +317,8 @@ lets {
 ```
 
 The `content` block above merges `let.credentials` into each provider’s
-attributes. A nested block is rendered inside the provider’s own `content`,
-only for the provider that has one:
+attributes. When a provider needs a nested block, the generator renders it
+inside that provider’s own `content` block.
 
 ```hcl
 tm_dynamic "provider" {
@@ -339,8 +338,8 @@ tm_dynamic "provider" {
 }
 ```
 
-The module block itself is generated for the providers a stack enables that
-also have credentials in the two maps, and only when there is at least one:
+The generator emits the module block only if at least one enabled provider
+has credentials in either of the two maps.
 
 ```hcl
 lets {
@@ -368,9 +367,9 @@ content {
 ```
 
 A SaaS stack sits outside the account tree, so it declares its own providers
-the way the region declared AWS, with whatever configuration is not a
-credential. It still needs an AWS provider, because that is what the lookup
-module reads Secrets Manager through:
+the same way the region declared AWS. Each declaration includes all settings
+except credentials. The stack still needs an AWS provider because the lookup
+module uses it to read from Secrets Manager.
 
 ```hcl title="stacks/saas/github/providers.tm.hcl"
 globals "terraform" "providers" "aws" {
@@ -400,7 +399,7 @@ globals "terraform" "providers" "firehydrant" {
 ```
 
 FireHydrant and GitHub have credential entries, so the stack gets the module
-block and each of those providers gets its references:
+block, and each of those providers gets its references:
 
 ```hcl title="stacks/saas/github/001_terramate_generated_providers.tf"
 // ... required_providers for aws, firehydrant and github; provider "aws" ...
@@ -430,18 +429,17 @@ credentials gets no module block at all.
 
 ## Reviewing a provider change
 
-The output is committed and generation is [enforced in continuous
-integration](/blog/posts/structuring-a-terraform-monorepo-with-terramate/). So
-a provider change arrives in review as one edit to a declaration, plus the
-exact set of stacks it rewrites. Moving the AWS provider to the next major
-version is a single `version` field in `stacks/imports/aws/provider.tm.hcl`.
-In the production repository this comes from, that one field feeds several
-hundred generated provider blocks. The diff that comes with it names every
-stack that picks the change up. `terramate list --changed` on the branch is
-the list the pipeline will plan.
+We commit the output and [enforce generation in continuous
+integration](/blog/posts/structuring-a-terraform-monorepo-with-terramate/).
+Reviewers see the edit to the declaration alongside the changes to every
+affected stack. To move the AWS provider to the next major version, I change
+a single `version` field in `stacks/imports/aws/provider.tm.hcl`. In the
+production repository this example comes from, that one field feeds several
+hundred generated provider blocks. Running `terramate list --changed` on the
+branch shows which stacks the pipeline will plan.
 
-A major upgrade is still a large commit. Splitting it by subtree reviews
-better than landing every stack at once.
+A major upgrade is still a large commit. Splitting it by subtree makes it
+easier to review.
 
 ## Limitations
 
@@ -453,11 +451,11 @@ Every credential reference is a string until `tm_hcl_expression` pastes it
 into the output, so `terramate generate` will happily render a reference to an
 output that does not exist.
 
-Attributes come from the declaration, but blocks do not. A provider whose
-credentials live in a nested block, as GitHub’s `app_auth` does, needs its own
-`tm_dynamic` and condition in the generator. Adding such a provider is a
-generator edit, not just a global.
+The declaration supplies attributes. For credentials that belong in a nested
+block, such as GitHub’s `app_auth`, the generator needs a dedicated
+`tm_dynamic` and a condition. Adding such a provider requires a change to
+the generator as well as a new global.
 
 ## What’s next?
 
-Everything in this series so far is for people who write Terraform. The next post turns the same generator machinery towards people who do not. [Generating Terraform for teams from one JSON file](/blog/posts/generating-terraform-for-teams-from-one-json-file/) lets a team describe its Slack channel, GitHub teams and on-call rotation in a `team.json`. The monorepo produces the Terraform. It is the point where an infrastructure monorepo starts paying off for developers, not only for the platform team.
+Everything in this series so far is for people who write Terraform. The next post shows how the same generator can help people who don’t. In [Generating Terraform for teams from one JSON file](/blog/posts/generating-terraform-for-teams-from-one-json-file/), a team describes its Slack channel, GitHub teams, and on-call rotation in `team.json`. The monorepo produces the Terraform. That’s where the monorepo starts paying off for developers as well as the platform team.

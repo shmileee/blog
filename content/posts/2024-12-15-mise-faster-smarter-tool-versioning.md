@@ -1,42 +1,42 @@
 ---
 title: Pinning tool versions with mise, and what not to pin
-description: One file pins Terraform for everyone who clones the repository; the version manager matters less than the decision of which tools deserve a pin at all.
+description: One file pins Terraform for everyone who clones the repository. Which tools are worth pinning, and which can you leave to update on their own?
 date: 2024-12-15 10:00:00
 categories:
   - devex
   - mise
 ---
 
-Every contributor and every CI job should run the same Terraform. The way to
-get that is a version file in the repository, read by a tool that installs
-what it names. I use [mise](https://mise.jdx.dev). It reads asdf’s
-`.tool-versions` as well as its own `mise.toml`, so a repository that pinned
-versions for asdf keeps working. The setup is three commands. The decision
-worth writing down is which tools to pin at all.
+Every contributor and every CI job should run the same version of Terraform.
+Put a version file in the repository and let a tool install the versions
+listed there. I use [mise](https://mise.jdx.dev). It reads asdf’s
+`.tool-versions` as well as its own `mise.toml`, so repositories that pin
+versions with asdf keep working. The setup takes three commands. The
+interesting question is which tools are worth pinning in the first place.
 
 > [!NOTE] Versions
 >
-> mise as of December 2024, Terraform 1.9. mise has kept moving since;
-> `mise.toml` is its native format and `.tool-versions` is kept for asdf
-> compatibility, and both are shown below.
+> These examples use mise as of December 2024 and Terraform 1.9.
+> The native mise format is `mise.toml`. For compatibility with asdf,
+> mise also reads `.tool-versions`. Both formats are shown below.
 
 ## The version file
 
-One line per tool, either in asdf’s format:
+Use one line per tool. Here’s the asdf format.
 
 ```text title=".tool-versions"
 terraform 1.9.7
 ```
 
-or in mise’s own:
+Here’s the same pin in mise’s native format.
 
 ```toml title="mise.toml"
 [tools]
 terraform = "1.9.7"
 ```
 
-`mise install` reads whichever is present and installs what it names, and
-the shell then resolves the pinned binary:
+Run `mise install` to read the file and install the listed tools.
+The shell then resolves the pinned binary.
 
 ```text
 mise install
@@ -49,13 +49,13 @@ terraform version
 # Terraform v1.9.7
 ```
 
-That is the entire setup for a contributor: clone, `mise install`, done. CI
-does the same, so a pipeline and a laptop disagree about a tool version only
-when the file changed between them.
+That’s the entire setup for a contributor. Clone the repository, run
+`mise install`, and you’re done. CI does the same, so the pipeline and
+your laptop agree on tool versions as long as they use the same file.
 
 ## One directory, another version
 
-In a monorepo one stack may still need an older Terraform than the rest:
+In a monorepo, one stack may still need an older version of Terraform.
 
 ```hcl
 terraform {
@@ -63,9 +63,10 @@ terraform {
 }
 ```
 
-Two commands cover it. `mise use terraform@1.9.4`, run in that directory,
-records the version in that directory’s configuration. It applies whenever the
-shell is inside it. For a one-off run that should leave nothing behind:
+Run `mise use terraform@1.9.4` in that stack’s directory to record the
+version in its local configuration. The pin applies whenever you work in
+that directory. For a one-off run that leaves no configuration behind,
+use this command.
 
 ```bash
 mise x terraform@1.9.4 -- terraform plan
@@ -76,24 +77,24 @@ path, and changes nothing else.
 
 ## What not to pin
 
-Pinning is not free. Every pinned tool is a stream of update pull requests
-from Renovate or Dependabot. Every merged one makes everyone run
-`mise install` again. So a pin has to buy something. Two examples of tools I
-leave out:
+Pinning is not free. Every pinned tool brings a stream of update pull
+requests from Renovate or Dependabot. Each time you merge one, everyone
+has to run `mise install` again. So a pin has to buy something. Here are
+two tools I leave out.
 
-The AWS CLI. Its minor releases almost never break anything a pipeline
-depends on, so a pin trades daily update noise for a guarantee nobody
-needed. Let it float.
+I let the AWS CLI float. Its minor releases almost never break anything a
+pipeline depends on. Pinning it would mean daily update noise for a
+guarantee nobody needs.
 
-Python, in a repository that is not a Python project. The system version is
-enough for a helper script. A project that *is* Python has a Python-native
-tool (uv, today) that manages interpreters and dependencies together. A second
-manager for the same interpreter helps nobody.
+I also leave Python out unless the repository is a Python project. The
+system version is enough for a helper script. For a Python project,
+a tool like uv can manage interpreters and dependencies together. A
+second manager for the same interpreter helps nobody.
 
-The tools that earn a pin are the ones whose version changes behaviour a
-reviewer cannot see in the diff. Terraform, because its state format and plan
-output depend on the version. Linters and formatters, because their rules do.
-And anything that generates code that gets committed.
+I pin tools when an upgrade can change behavior in ways a reviewer can’t
+see in the diff. Terraform earns a pin because its state format and plan
+output depend on the version. Linters and formatters qualify because their
+rules can change. I also pin anything that generates code we commit.
 
 ## Limitations
 
@@ -102,12 +103,12 @@ activated (`mise activate` in the shell’s startup file). Without activation,
 `mise x` is the reliable form, and a script that assumes activation fails
 quietly on a machine without it.
 
-Tools outside mise’s core set are installed through asdf plugins. The quality
-of the install is then the quality of that plugin. A plugin that builds from
-source turns `mise install` into a compile.
+Tools outside mise’s core set are installed through asdf plugins, so the
+installation is only as reliable as the plugin. If a plugin builds from
+source, `mise install` has to compile the tool.
 
-Two version files in one repository, `.tool-versions` for asdf users and
-`mise.toml` for mise, drift the moment one is edited without the other. Pick
-`mise.toml`. mise still reads a `.tool-versions` that is already there, so
-the asdf holdouts lose nothing while they move, and no repository needs a
-second file.
+Keeping both `.tool-versions` for asdf users and `mise.toml` for mise
+creates a problem. The files drift apart the moment someone edits only
+one. I use `mise.toml` for new setups. If your repository already has
+`.tool-versions`, mise can read it while the team transitions. You only
+need one file at a time.

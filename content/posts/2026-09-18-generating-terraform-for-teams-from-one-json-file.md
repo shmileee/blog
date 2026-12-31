@@ -1,41 +1,41 @@
 ---
 title: Generating Terraform for teams from one JSON file
-description: "Self-service for developers: a team describes its Slack channel, GitHub teams and on-call rotation in one JSON file, and the Terraform is generated."
+description: "Teams describe their Slack channel, GitHub teams, and on-call rotation in a single JSON file. Terramate generates the Terraform configuration."
 date: 2026-09-18 09:00:00
 categories:
   - terraform
   - terramate
 ---
 
-Adding a team is a directory, a JSON file and a pull request. The file says
-what the team has: a Slack channel, GitHub teams, an on-call rotation. A
-generator writes the Terraform for it; nobody copies it from the team next
+Adding a team takes a directory, a JSON file, and a pull request. The file
+describes the team’s Slack channel, GitHub teams, and on-call rotation. A
+generator writes the Terraform so nobody has to copy it from the team next
 door.
 
 > [!NOTE] Series and versions
 >
 > Third post in a series on Terraform and Terramate, after
 > [Generating Terraform providers with Terramate](/blog/posts/generating-terraform-providers-with-terramate/).
-> Terramate 0.17.3, Terraform 1.15.8 and
-> [check-jsonschema](https://github.com/python-jsonschema/check-jsonschema) 0.38;
-> team names are placeholders.
+> Terramate 0.17.3, Terraform 1.15.8, and
+> [check-jsonschema](https://github.com/python-jsonschema/check-jsonschema) 0.38.
+> Team names are placeholders.
 
 ## Why a team is infrastructure
 
-A team exists in more places than the org chart. It is a GitHub team with
-repository permissions, a Slack channel, an on-call schedule with an
-escalation policy, and the links between them. Each lives in a different
-system with its own admin console. A team assembled by clicking through them
-is as consistent as the person who did the clicking.
+A team exists in more places than the org chart. It has a GitHub team with
+repository permissions, a Slack channel, and an on-call schedule with an
+escalation policy. Each lives in a different system with its own admin
+console. If you set everything up by hand, the result is only as consistent
+as the person doing the clicking.
 
 Declaring teams as code gives them what infrastructure already has. One
 declaration produces the same footprint in every system. Every change is a
 reviewed pull request. A channel renamed by hand shows up as drift in the next
-plan. Removing a team is the reverse of creating one. What a team has to say
-about itself is small: which GitHub teams, which channel, which hours the
-rotation covers. Everything else is policy, written once for every team, and
-Terramate’s [code generation](https://terramate.io/docs/cli/code-generation/)
-supplies it.
+plan. Removing a team is the reverse of creating one. A team needs to specify
+only which GitHub teams and Slack channel it uses and which hours its
+rotation covers. Everything else is policy, written once for all teams and
+applied through Terramate’s [code
+generation](https://terramate.io/docs/cli/code-generation/).
 
 ## The team descriptor
 
@@ -87,15 +87,14 @@ a person writes:
 }
 ```
 
-Nothing here names a Terraform module, a provider or a resource. The keys are
-platforms and the values are the two or three facts each platform needs; every
-default lives in the generator.
+Nothing here names a Terraform module, a provider, or a resource. The keys
+identify platforms, and the values supply the two or three facts each
+platform needs. All the defaults live in the generator.
 
-A [JSON Schema](https://json-schema.org/), checked in pre-commit and in
-continuous integration, rejects a malformed descriptor. The three platform
-definitions are the long part of the file and are left out here. What matters
-is `additionalProperties` set to false at every level, so a misspelled key is
-an error rather than silently ignored:
+A [JSON Schema](https://json-schema.org/) check runs in a pre-commit hook and
+in continuous integration. I’ve omitted the three platform definitions, which
+take up most of the file. The key detail is that `additionalProperties` is
+set to false at every level, so a misspelled key triggers an error.
 
 ```json title="stacks/teams/team.schema.json"
 {
@@ -124,8 +123,8 @@ check-jsonschema --schemafile stacks/teams/team.schema.json \
 
 ## Parsing it with Terramate
 
-One `teams.tm.hcl` at the root of `stacks/teams` applies to every team
-directory below it. Two globals do the parsing:
+A single `teams.tm.hcl` file at the root of `stacks/teams` applies to every
+team directory below it. Two globals do the parsing.
 
 ```hcl title="stacks/teams/teams.tm.hcl"
 globals {
@@ -141,9 +140,10 @@ descriptor never repeats it.
 
 ## One generated file per platform
 
-Each platform gets its own `generate_hcl` block in the same file, guarded by
-whether the descriptor mentions it at all. As in the provider generator,
-functions prefixed `tm_` are Terraform’s, run at generation time:
+Each platform gets its own `generate_hcl` block in the same file. The block
+runs only if the descriptor mentions that platform. As in the provider
+generator, Terramate runs Terraform functions prefixed with `tm_` at
+generation time.
 
 ```hcl title="stacks/teams/teams.tm.hcl"
 generate_hcl "100_terramate_generated_github_teams.tf" {
@@ -179,7 +179,7 @@ mirror its descriptor’s top-level keys:
 
 <figure class="concept-diagram wide" data-concept-diagram>
   <div class="diagram-exhibit" data-exhibit>
-    <svg viewBox="0 0 640 240" role="img" aria-label="A team.json descriptor enters teams.tm.hcl, which holds three generate_hcl blocks, each guarded by whether the descriptor mentions github, slack or oncall. Each block that fires writes one file: 100_terramate_generated_github_teams.tf with one module per GitHub team, 101_terramate_generated_slack.tf with one Slack module, 102_terramate_generated_oncall.tf with one module per schedule.">
+    <svg viewBox="0 0 640 240" role="img" aria-label="A team.json descriptor enters teams.tm.hcl, which holds three generate_hcl blocks, one each for github, slack, and oncall. Each block runs only if the descriptor names its platform. The possible output files are 100_terramate_generated_github_teams.tf with one module per GitHub team, 101_terramate_generated_slack.tf with one Slack module, and 102_terramate_generated_oncall.tf with one module per schedule.">
       <defs>
         <marker id="team-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
           <path d="M0 0 L10 5 L0 10 z" fill="var(--color-border)" />
@@ -203,21 +203,21 @@ mirror its descriptor’s top-level keys:
       <path d="M282 206 H 318" stroke="var(--color-border)" fill="none" marker-end="url(#team-arrow)" />
       <rect x="320" y="64" width="312" height="44" rx="6" fill="var(--color-surface)" stroke="var(--color-border)" />
       <text x="332" y="83" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)">100_terramate_generated_github_teams.tf</text>
-      <text x="332" y="99" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">one module per github team</text>
+      <text x="332" y="99" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">one module per GitHub team</text>
       <rect x="320" y="124" width="312" height="44" rx="6" fill="var(--color-surface)" stroke="var(--color-border)" />
       <text x="332" y="143" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)">101_terramate_generated_slack.tf</text>
-      <text x="332" y="159" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">one slack module</text>
+      <text x="332" y="159" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">one Slack module</text>
       <rect x="320" y="184" width="312" height="44" rx="6" fill="var(--color-surface)" stroke="var(--color-border)" />
       <text x="332" y="203" font-family="var(--font-mono)" font-size="12" fill="var(--color-text)">102_terramate_generated_oncall.tf</text>
       <text x="332" y="219" font-family="var(--font-mono)" font-size="11" fill="var(--color-text-muted)">one module per schedule</text>
     </svg>
   </div>
-  <figcaption class="exhibit-caption">One descriptor in, one Terraform file out per platform it names; a platform the descriptor leaves out produces no file.</figcaption>
+  <figcaption class="exhibit-caption">The generator writes one Terraform file for each platform the descriptor names.</figcaption>
 </figure>
 
-`team-platform` declares three platforms and `team-payments` none yet, so one
-gets three files and the other only the two every stack gets from the shared
-imports:
+`team-platform` declares three platforms, so it gets three platform files.
+`team-payments` hasn’t declared any yet, so it gets only the two files every
+stack inherits from the shared imports.
 
 ```text
 terramate generate
@@ -260,7 +260,7 @@ module "github_team_frontend" {
 
 ## Onboarding and teardown
 
-Adding a team is four steps, and only one of them is a decision:
+Adding a team takes four steps. Only one requires a decision.
 
 ```bash
 mkdir stacks/teams/team-search
@@ -269,17 +269,17 @@ terramate create stacks/teams/team-search
 git add stacks/teams/team-search && git commit
 ```
 
-`terramate create` writes the `stack.tm.hcl` marker with its id and runs
-generation. So the pull request contains the descriptor plus every file
-derived from it. A reviewer reads the JSON. The HCL beside it either matches
-the policy or the generator has a bug.
+`terramate create` writes the `stack.tm.hcl` marker with the stack ID and
+runs the generator. The pull request contains the descriptor and every file
+derived from it. A reviewer reads the JSON. If the HCL beside it doesn’t
+match the policy, the generator has a bug.
 
-In the production repository this runs in, a few dozen descriptors add up to
-about a thousand lines of JSON. Those, plus a generator under three hundred
-lines, stand in for several thousand lines of Terraform that nobody writes or
-reviews.
+In the production repository, a few dozen descriptors add up to about a
+thousand lines of JSON. The generator is under three hundred lines long.
+Together, they save us from writing and reviewing several thousand lines
+of Terraform.
 
-Teardown runs the same machinery backwards. The real schema wraps the object
+Teardown runs the same machinery backward. The real schema wraps the object
 shown earlier in a `oneOf` whose other branch accepts an empty object and
 nothing else:
 
@@ -309,21 +309,22 @@ terramate generate
 #     [-] 102_terramate_generated_oncall.tf
 ```
 
-The module calls are gone from the configuration, so the next plan is a destroy
-of exactly those resources, reviewable as a diff before anyone runs it.
+With the module calls gone from the configuration, the next plan shows
+exactly which resources Terraform will destroy. Anyone can review that diff
+before the apply.
 
 ## Limitations
 
-Deleting a key is a destroy. That is correct, and it is also one keystroke
-from removing a channel a team is using. The schema and the review are the
-only guardrails.
+Deleting a key tells Terraform to destroy the corresponding resources. That’s
+intentional, but it puts you one keystroke away from removing a channel a
+team still uses. The schema and the review are the only guardrails.
 
-The descriptor can only say what the generator already understands. A new
-platform, or a field the modules do not take yet, is a change to
-`teams.tm.hcl` and to a module, which is platform-team work. Self-service ends
-at the schema.
+The descriptor can express only what the generator already understands.
+Supporting a new platform or a field the modules don’t yet accept requires
+the platform team to change both `teams.tm.hcl` and a module. Self-service
+ends at the schema.
 
-Accepting `{}` costs error quality. A `oneOf` makes the validator report the
+Accepting `{}` makes error messages less helpful. A `oneOf` makes the validator report the
 branch it judged closest. For a descriptor with one typo, that is the
 empty-object branch, so the message blames every top-level key instead of the
 misspelled one. Moving the empty case out of the schema and into the
@@ -338,4 +339,4 @@ commit touching every team directory.
 
 ## What’s next?
 
-The next post in the series is about doing this at scale. It takes an existing repository of a few hundred flat Terraform directories into the layout the first three posts describe. It moves one stack at a time, with a plan gate strict enough that an agent can do the moving. [Migrating Terraform stacks to Terramate with an agent](/blog/posts/migrating-terraform-stacks-to-terramate-with-an-agent/) is that procedure, and what it took to hand it over.
+The next post in the series is about doing this at scale. [Migrating Terraform stacks to Terramate with an agent](/blog/posts/migrating-terraform-stacks-to-terramate-with-an-agent/) shows how to move a few hundred flat Terraform directories into the layout the first three posts describe. It walks through the migration one stack at a time and explains how a strict plan check made it possible to hand the work to an agent.

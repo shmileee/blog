@@ -8,15 +8,15 @@ categories:
 ---
 
 Three times in as many weeks, we tried to release two packages from one
-of our monorepos. Each time we got two green CI jobs, two Git tags and
+of our monorepos. Each time, we got two green CI jobs, two Git tags, and
 one GitHub release. The other package was missing its changelog entry too.
 
 The first attempt to publish that package had failed just after pushing
 the tag. Our script tried again, and that's what turned the job green.
 [semantic-release](https://github.com/semantic-release/semantic-release)
 decides what to publish by reading the commits since the last release
-tag. On the second attempt it found its own tag, counted zero commits
-since then and exited successfully.
+tag. On the second attempt, it found its own tag, saw that no commits had
+been made since then, and exited successfully.
 
 Upgrading semantic-release fixed the race between the two jobs. We
 still needed a way to tell when it was safe to retry, especially on a
@@ -40,8 +40,8 @@ I'll assume you're familiar with
 ## Two releases, one notes ref
 
 Take a repository with two packages, `modules/db` and `modules/queue`.
-By _package_ I mean any directory we version independently, whether it
-holds a Terraform module, a Helm chart or a library. A push that changes
+By _package_, I mean any directory we version independently, whether it
+holds a Terraform module, a Helm chart, or a library. A push that changes
 both packages starts two CI jobs, each running semantic-release in its
 own package directory.
 
@@ -70,7 +70,7 @@ each package its own _tag series_, so `db` can go from `db-v1.0.0` to
 
 semantic-release records each version's release channel in a
 [Git note](https://git-scm.com/docs/git-notes). Notes let you attach
-text to a Git object without changing it. They live under `refs/notes/`
+text to a Git object without changing it. They live under `refs/notes/`,
 and you push them separately from branches and tags.
 
 Until version 23, both jobs wrote their notes to the same ref,
@@ -109,7 +109,7 @@ wait
 ```
 
 I ran this five times. Each time, one of the two jobs failed. Here's the
-first error, with the path shortened, the lines wrapped and the timestamps
+first error, with the path shortened, the lines wrapped, and the timestamps
 and stack trace omitted.
 
 ```text
@@ -156,14 +156,14 @@ finds `db-v1.0.0` pointing at the very commit it's about to release.
 The count was right. The "last release" was the one we were still
 trying to publish.
 
-semantic-release exits with status `0` and the loop ends. If Git already
+semantic-release exits with status `0`, and the loop ends. If Git already
 tracks `CHANGELOG.md`, the `git restore` at the top of the loop has also
 discarded the entry the first attempt wrote.
 
 Would upgrading have made the loop safe? I tried it on 25.0.9 and made
 the remote reject the first _tag_ push. The job still went green. Git
 had created the tag locally before pushing it, and semantic-release
-found it on the second attempt. This time even the tag was missing from
+found it on the second attempt. This time, even the tag was missing from
 the remote.
 
 If the tag exists only in the checkout, we can delete it and try again.
@@ -177,7 +177,7 @@ reached the remote.**
 
 Sometimes we _wanted_ a second attempt and never got one.
 Before analyzing the commits, semantic-release checks whether the local
-branch is up to date. If someone pushed to `main` after our last
+branch is up to date. If someone had pushed to `main` since our last
 `git pull`, the run ended here.
 
 ```text
@@ -195,7 +195,7 @@ week, with peaks of 14 in a minute. Of the 47 release jobs we sampled,
 and failed.
 
 On the first attempt, 45 to 85 seconds went by between `git pull` and
-the branch check. On subsequent attempts it took about 5 seconds.
+the branch check. On subsequent attempts, it took about 5 seconds.
 
 The difference was the Git history. `actions/checkout`
 [fetches a single commit by default](https://github.com/actions/checkout#readme),
@@ -213,8 +213,8 @@ The download takes just as long, but `git pull` now picks up any changes
 that landed while we were fetching the history. Even on the first
 attempt, `main` only has to stay put for a few seconds.
 
-A burst of pushes can still catch several attempts in a row. We now
-wait 10 seconds before the second attempt, 20 before the third and so
+A burst of pushes can still leave us behind on several attempts in a row. We
+now wait 10 seconds before the second attempt, 20 before the third, and so
 on, up to six attempts in all.
 
 ## One queue per tag series
@@ -244,16 +244,16 @@ release:
 ```
 
 By default, if one job in a matrix fails, GitHub Actions cancels the
-others. Cancel `queue` just after it pushes its tag and we're back where
+others. Cancel `queue` just after it pushes its tag, and we're back where
 we started. That's why the example also sets `fail-fast: false`.
 
-> [!WARNING] A waiting release can be cancelled
+> [!WARNING] A waiting release can be canceled
 >
 > By default, a concurrency group has room for just _one_ waiting job.
 > A newer job takes its place, even with `cancel-in-progress: false`.
 > If both jobs are for the same directory, the newer one picks up the
-> skipped commits. If one is for the chart and the other for its values,
-> it doesn't.
+> skipped commits. If one job is for the chart and the other is for its
+> values, the newer job misses the skipped commits.
 >
 > We lost 16 waiting jobs this way in about five weeks. I'd use
 > `queue: max`, which GitHub documents as allowing up to 100 jobs to wait
@@ -266,7 +266,7 @@ on `origin` came from that job.
 
 Our wrapper lists the package's tags on `origin` before the first
 attempt. If semantic-release fails or reports that the branch is behind,
-we fetch the list again. We only retry if the second list contains no
+we fetch the list again. We retry only if the second list contains no
 new tags.
 
 For `db`, `series` is `db-v[0-9]*`. Requiring a digit after the `v` keeps
@@ -318,9 +318,9 @@ in a disposable CI checkout.
 
 | Code | What happened | Next step |
 | --- | --- | --- |
-| `0` | The run succeeded or there was nothing to release. | Check for a changelog to push. |
+| `0` | The run succeeded, or there was nothing to release. | Check for a changelog to push. |
 | `1` | The initial lookup failed, or we ran out of attempts without seeing a new remote tag. | Safe to rerun the job. |
-| `2` | A new tag reached the remote and a later step failed. | Try to push the changelog, then fail the job. |
+| `2` | A new tag reached the remote, and a later step failed. | Try to push the changelog, then fail the job. |
 | `3` | We couldn't read the remote tags after a failure. | Stop and check whether the tag got through. |
 
 ## Landing the changelog
@@ -333,7 +333,7 @@ The [`@semantic-release/git`](https://github.com/semantic-release/git)
 plugin commits and pushes the changelog _before_ semantic-release creates
 the tag. If Git rejects the push, the release stops there. We let
 semantic-release write the changelog, then commit and push it in a
-separate step. That way we can retry the push on its own.
+separate step. That way, we can retry the push on its own.
 
 ```bash title="scripts/release.sh"
 push_changelog() {
@@ -360,7 +360,7 @@ jobs edit different files, so their changelog entries don't conflict.
 The random delay staggers the retries when several jobs lose the race at
 once.
 
-In CI we occasionally got "Committer identity unknown", but only when
+In CI, we saw the error "Committer identity unknown" only when
 another job had pushed first. A rebase rewrites the commit, so Git needs
 the same committer name and email address it needs for `git commit`.
 We set both once for the whole script.
@@ -400,18 +400,18 @@ It still sees every commit since the last `db` tag, including changes to
 `queue`. So the next time the `db` job runs, a fix to `queue` alone can
 be enough to bump the version of `db`.
 
-In a small repository I'd start with
+In a small repository, I'd start with
 [semantic-release-monorepo](https://github.com/pmowrer/semantic-release-monorepo),
 last released in February 2024. It filters commits by directory, running
 [one `git diff-tree` per commit](https://github.com/pmowrer/semantic-release-monorepo/blob/a734b063bc4f325f6f70a8fbf0634d9bb02b9df5/src/git-utils.js#L21-L25).
 That adds up when a package goes a long time between releases.
 
-With `git rev-list` we can ask Git for all the commits that touched a
+With `git rev-list`, we can ask Git for all the commits that touched a
 directory in one go. We use that list to filter the commits we pass to
 the commit analyzer and the release notes generator.
 
 A dry run across all 99 packages used to take **about an hour and
-23 minutes**. With the new filter it took **just over three minutes**.
+23 minutes**. With the new filter, it took **just over three minutes**.
 
 Before switching, we compared the two filters across 17,733 commits
 and 119 directories. They picked exactly the same commits in every
@@ -471,8 +471,8 @@ all 16 releases and their changelogs made it through.
 
 I ran one more round on 25.0.9 with another process pushing to `main`
 roughly once a second for half a minute. All four jobs fell behind on
-their first two attempts. Each published on its third, once the pushes
-stopped.
+their first two attempts. Once the pushes stopped, each job published on its
+third attempt.
 
 From late November through the end of December, we ran 879 release jobs
 across the two production repositories. **All 762 tags those jobs created
@@ -506,9 +506,10 @@ still pending, release-please
 [won't open a new PR](https://github.com/googleapis/release-please/blob/709df69c70609f7125b44a868e6a0298f512f054/src/manifest.ts#L956-L964),
 so the next fix to `queue` has to wait too.
 
-On a busy branch I'd check `commit-search-depth`. The
+On a busy branch, I'd check `commit-search-depth`. The
 [default of 500 commits](https://github.com/googleapis/release-please/blob/709df69c70609f7125b44a868e6a0298f512f054/docs/manifest-releaser.md)
-covers about 22 hours in our busier repository, sometimes as little as 6.
+covers about 22 hours in our busier repository, sometimes as little as 6
+hours.
 Older changes can drop out of the version calculation and changelog
 with only a warning in the log. Raising the limit costs more API calls.
 
@@ -529,9 +530,9 @@ will treat a skipped release as a success again. Check that string on
 every upgrade. Version 26 is out, and I haven't tested it yet.
 
 Two packages released from the same commit can leave two notes on that
-commit, one for each tag. In that case semantic-release
+commit, one for each tag. In that case, semantic-release
 [fails to parse them](https://github.com/semantic-release/semantic-release/issues/4073)
-and falls back to the default channel. In my tests I released everything
+and falls back to the default channel. In my tests, I released everything
 from `main` to the default channel, so the fallback made no difference.
 If you use prerelease branches or other channels, read that issue first.
 

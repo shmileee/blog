@@ -9,7 +9,7 @@ categories:
 
 Kyverno is the policy engine for our Kubernetes clusters.
 [Version 1.20](https://github.com/kyverno/kyverno/releases/tag/v1.20.0)
-no longer runs `ClusterPolicy` rules. Migrating on 1.19 let us
+no longer runs `ClusterPolicy` rules. Migrating while we were still on 1.19 let us
 test the old and new policies side by side.
 
 The manifests are still YAML. The checks and patches now use
@@ -39,7 +39,7 @@ policies and the Argo CD check.
 
 ## Rewriting Docker Hub image addresses
 
-In 2024 I [wrote a Kyverno policy](/blog/posts/rewriting-docker-image-registries-with-kyverno/)
+In 2024, I [wrote a Kyverno policy](/blog/posts/rewriting-docker-image-registries-with-kyverno/)
 so a team could put `image: nginx` in a pod manifest and have the
 node pull this image instead.
 
@@ -47,20 +47,20 @@ node pull this image instead.
 111111111111.dkr.ecr.eu-west-1.amazonaws.com/docker-hub/library/nginx:latest
 ```
 
-That address points at our [pull-through cache in Amazon ECR](/blog/posts/setting-up-pull-through-cache-repositories-in-aws-ecr/).
-On the first pull ECR fetches nginx from Docker Hub and keeps a copy.
+That address points to our [pull-through cache in Amazon ECR](/blog/posts/setting-up-pull-through-cache-repositories-in-aws-ecr/).
+On the first pull, ECR fetches nginx from Docker Hub and keeps a copy.
 When we replace a few nodes at once, they can all pull that copy
 without running into Docker Hub's rate limit.
 
 Kyverno's admission webhook changes the address before the API
 server stores the pod. The manifest in Git still says `image: nginx`.
-In the new [`MutatingPolicy`](https://kyverno.io/docs/policy-types/mutating-policy/)
+In the new [`MutatingPolicy`](https://kyverno.io/docs/policy-types/mutating-policy/),
 a CEL expression picks the images to change and builds their new
 addresses.
 
 ### Three ways to spell nginx
 
-`nginx`, `docker.io/nginx` and `docker.io/library/nginx` all name the
+`nginx`, `docker.io/nginx`, and `docker.io/library/nginx` all name the
 same image. Docker Hub lets you leave out `library/` for official
 images. [ECR requires it](https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-working-pulling.html).
 Add it to every image, though, and `acme/api` ends up under
@@ -69,7 +69,7 @@ Add it to every image, though, and `acme/api` ends up under
 The old policy used a regular expression to add `library/` to names
 without a slash, then called `image_normalize` to fill in the registry
 and tag. That works for `nginx` and `docker.io/library/nginx`.
-`docker.io/nginx` has a slash and still needs `library/`.
+`docker.io/nginx` has a slash but still needs `library/`.
 
 In CEL, Kyverno's [image library](https://kyverno.io/docs/policy-types/cel-libraries/#image-library)
 fills in `library/` for official images. All three spellings give
@@ -101,7 +101,7 @@ object.spec.containers
     image(c.image).registry() == 'index.docker.io')
 ```
 
-`object` is the incoming pod and `c` is each container in turn.
+`object` is the incoming pod, and `c` represents each container in turn.
 `isImage` skips names Kyverno can't parse. Without it, one bad
 image reference can stop the rewrite for the whole pod.
 
@@ -110,12 +110,12 @@ Only nginx makes it through the filter. In the
 match and builds an entry with just the container's name and its new
 image address, keeping the tag or digest. Kyverno merges the patch
 by name with `ApplyConfiguration`, so there's no need to copy the
-container's ports, environment variables or volume mounts.
+container's ports, environment variables, or volume mounts.
 
 ### What one pod caught that the replay missed
 
 Adding four more containers to that pod covers all three spellings
-of nginx, an explicit `index.docker.io` address and an image from
+of nginx, an explicit `index.docker.io` address, and an image from
 `acme`.
 
 ```yaml title="pod.yaml"
@@ -140,11 +140,11 @@ spec:
       image: docker.io/acme/api:1.4
 ```
 
-Our chart includes unlabelled namespaces. To opt out, you label
+Our chart includes unlabeled namespaces. To opt out, you label
 a namespace `pull-through-enabled=false`. The example below is
-opt-in so you can try the rewrite in just one namespace.
+opt-in, so you can try the rewrite in just one namespace.
 
-On Kyverno 1.19 I labelled `demo` and ran `kubectl create` twice,
+On Kyverno 1.19, I labeled `demo` and ran `kubectl create` twice,
 once with each policy. `--dry-run=server` returns the pod as it
 would look after admission without saving it.
 
@@ -173,13 +173,13 @@ altogether. Neither spelling appeared in the local replay.
 Listing the containers in manifest order hides one other difference.
 The `exporter` container from Quay came first in the manifest and
 _fifth_ in the old policy's output. All four containers whose images
-Kyverno rewrote had moved ahead of it. With the new policy it stayed
+Kyverno rewrote had moved ahead of it. With the new policy, it stayed
 first.
 
 Container order matters for Deployments. Although the policy only lists
 `pods`, Kyverno [generates rules for pod controllers](https://kyverno.io/docs/policy-types/mutating-policy/#autogen),
 so the rewrite also runs on the pod templates in Deployments,
-ReplicaSets and CronJobs. If the old policy reordered a Deployment's
+ReplicaSets, and CronJobs. If the old policy reordered a Deployment's
 containers, the next apply can put them back in manifest order.
 That change to the pod template is enough to trigger a rollout
 even if every image stays the same.
@@ -193,7 +193,7 @@ their images from Quay?
 Kyverno periodically checks the resources already in the cluster
 against the policies that apply to them. Each of these
 _background scans_ can report the same violation again. With
-`--dry-run=server` there was no pod left to scan.
+`--dry-run=server`, there was no pod left to scan.
 
 Keep just the `exporter` container in `pod.yaml`. The namespace
 still has the label, but the only image comes from Quay. There's
@@ -202,7 +202,7 @@ nothing for the Docker Hub policy to rewrite.
 To reproduce the warning, apply the [policy below](#the-complete-docker-hub-policy)
 without the `evaluation` block so background scans stay on. Run
 `kubectl create -f pod.yaml` without `--dry-run=server` and wait
-for the next scan. On my kind cluster I saw the warning on both
+for the next scan. On my kind cluster, I saw the warning on both
 pods and their controllers.
 
 ```text
@@ -219,12 +219,12 @@ ReplicaSet   policy patch-docker-io-image-registry/ fail: mutation is not applie
 The replay compared image names. Kyverno's scanner compares the
 _whole pod_.
 In both [1.19.2](https://github.com/kyverno/kyverno/blob/v1.19.2/pkg/controllers/report/utils/scanner.go#L263-L273)
-and [1.20.0](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/controllers/report/utils/scanner.go#L204-L214)
+and [1.20.0](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/controllers/report/utils/scanner.go#L204-L214),
 the scanner applies the policy to a copy in memory. If the copy
 differs from the stored pod, Kyverno reports `mutation is not applied`.
 
-In both versions the patched copy of the pod running just the
-exporter had one extra key under `spec`.
+In both versions, the patched copy of the pod that ran only the exporter had
+one extra key under `spec`.
 
 ```diff
 + "initContainers": null
@@ -250,7 +250,7 @@ workloads alone. Changing them requires
 `spec.evaluation.mutateExisting.enabled`, which defaults to `false`.
 
 The old policy had `background: false` because the rewrite only
-needed to run at admission. During the migration I missed the new
+needed to run at admission. During the migration, I missed the new
 setting, `spec.evaluation.background.enabled`. It defaults to
 `true`, so I turned it off.
 
@@ -271,14 +271,14 @@ let the update through.
 
 Suppose you deploy a service to ten clusters. One Argo CD
 [ApplicationSet](/blog/posts/demystifying-argocd-applicationsets-pt1/)
-holds the list and generates an Application for each cluster. A bad
-merge that empties the list can delete all ten Applications and
-take the workloads they manage with them.
+holds the list and generates an Application for each cluster. A bad merge
+that empties the list can delete all ten Applications along with the
+workloads they manage.
 
 To [keep the workloads running](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Application-Deletion/),
 you set `spec.syncPolicy.preserveResourcesOnDeletion` to `true` on
 the ApplicationSet. The old `ClusterPolicy` used a YAML pattern to
-require that setting. In the new `ValidatingPolicy` the same
+require that setting. In the new `ValidatingPolicy`, the same
 check fits in one CEL expression.
 
 ```text
@@ -304,7 +304,7 @@ it couldn't find the resource and let Kubernetes save the policy.
 You can [install a policy before the CRD it refers to](https://github.com/kyverno/kyverno/pull/12722),
 and my typo looked just like a missing CRD.
 
-On Kyverno 1.19.2 I replayed the same Application status update
+On Kyverno 1.19.2, I replayed the same Application status update
 twice. The old rule didn't match. With just the API version added,
 it reported the violation.
 
@@ -314,7 +314,7 @@ it reported the violation.
 +   - argoproj.io/v1alpha1/Application
 ```
 
-The `ValidatingPolicy` lists the API group, version and resources
+The `ValidatingPolicy` lists the API group, version, and resources
 separately, so both kinds finally matched. Restricting
 the list to `applicationsets` stopped the events on Applications.
 
@@ -419,7 +419,7 @@ it, evaluating the expression on the test pod would fail with
 >
 > On 1.19.2, adding that subresource here [disables rule generation
 > for pod controllers](https://github.com/kyverno/kyverno/blob/v1.19.2/pkg/cel/autogen/support.go#L25-L41),
-> so I'd use a separate policy for those updates. On [1.20](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/cel/autogen/support.go#L39-L52)
+> so I'd use a separate policy for those updates. On [1.20](https://github.com/kyverno/kyverno/blob/v1.20.0/pkg/cel/autogen/support.go#L39-L52),
 > you can list it alongside `pods` in the same rule. Either way,
 > rewrite only the images of newly added ephemeral containers.
 
@@ -441,15 +441,15 @@ expression for that field change.
 +   }))
 ```
 
-`optMap` only runs the filter and mapping when the list is present.
-Otherwise the leading `?` leaves the field out of the patch. Both
+`optMap` runs the filter and mapping steps only when the list is present.
+Otherwise, the leading `?` leaves the field out of the patch. Both
 scanners still flagged a pod with an init container pulling
 `busybox:1.37` straight from Docker Hub.
 
 ## Before upgrading to 1.20
 
 While you're on 1.19, run this on each cluster to see what's left
-to migrate. By default the [1.20 Helm chart](https://github.com/kyverno/kyverno/blob/v1.20.0/charts/kyverno/README.md#legacy-policy-resources-gate)
+to migrate. By default, the [1.20 Helm chart](https://github.com/kyverno/kyverno/blob/v1.20.0/charts/kyverno/README.md#legacy-policy-resources-gate)
 blocks the upgrade if it finds any of these legacy resources.
 
 ```bash
@@ -485,6 +485,6 @@ For Docker Hub, try the [version with `optMap` and background scans on](#keeping
 The pod in `demo` with just the exporter from Quay and no init
 containers should pass the next scan.
 
-For Argo CD, leave `preserveResourcesOnDeletion` off a test
-ApplicationSet on purpose. Kyverno should report a violation on
-the ApplicationSet and none on the ten Applications it generates.
+For Argo CD, deliberately omit `preserveResourcesOnDeletion` from a test
+ApplicationSet. Kyverno should report a violation on the ApplicationSet and
+none on the ten Applications it generates.

@@ -1,6 +1,6 @@
 ---
-title: Setting up pull through cache repositories in AWS ECR
-description: Cache Docker Hub, Quay and the Kubernetes registry once in a shared-services ECR and let every account in the organisation pull through it; the Terraform, and the two permissions that are easy to miss.
+title: Setting up pull-through cache repositories in AWS ECR
+description: How to share an ECR pull-through cache for Docker Hub, Quay, and the Kubernetes registry across AWS accounts, including two easy-to-miss permissions.
 date: 2024-12-12 08:00:00
 categories:
   - aws
@@ -8,31 +8,31 @@ categories:
   - ecr
 ---
 
-A pull through cache repository is ECR acting as a proxy for a public
-registry. The first pull of an image fetches it from upstream and stores it.
-Later pulls are served from ECR. I set one up in a shared-services account for
-three reasons. It gives an approved list of upstream registries instead of
-whatever a manifest happens to name. Images stay available when the upstream
-is not. And Docker Hub rate limits stop hitting clusters that reschedule pods
-all day. This is the Terraform for it, and the two permissions that are easy
-to miss.
+A pull-through cache lets ECR act as a proxy for a public registry. On
+the first pull, ECR fetches the image from upstream and stores it. ECR
+serves subsequent pulls from the cache. I set one up in a shared-services
+account for three reasons. It lets us choose which upstream registries to
+approve. Cached images stay available when an upstream registry goes down.
+And clusters that reschedule pods all day stop hitting Docker Hub’s rate
+limits. Here’s the Terraform configuration I use, including two permissions
+that are easy to miss.
 
 > [!NOTE] Versions and placeholders
 >
-> Terraform AWS provider 5.x with `terraform-aws-modules/ecr` 2.3 and
-> `terraform-aws-modules/secrets-manager` 1.x, as run in December 2024. The
-> account id `111111111111`, the region `eu-west-1` and the credentials are
-> placeholders. The list of registries ECR can cache has grown since; the
+> These examples use version 5.x of the Terraform AWS provider,
+> `terraform-aws-modules/ecr` 2.3, and `terraform-aws-modules/secrets-manager`
+> 1.x as of December 2024. The account ID `111111111111`, the region
+> `eu-west-1`, and the credentials are placeholders. The list of registries ECR can cache has grown since then. The
 > [current list](https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache.html)
 > is in the AWS documentation.
 
 ## How a pull goes through the cache
 
-A pull through cache rule maps a prefix in your registry to one upstream. A
-client pulls from your registry under that prefix. On the first request, ECR
-fetches the image from the upstream and creates a repository for it. Every
-later pull is served from ECR. The first path segment after the registry is
-the rule’s prefix:
+A pull-through cache rule maps a prefix in your registry to one upstream
+registry. A client pulls from your registry under that prefix. On the first
+request, ECR fetches the image from upstream and creates a repository for it.
+ECR serves all subsequent pulls. The first path segment after the registry
+is the rule’s prefix.
 
 | Upstream | Image reference to pull |
 | --- | --- |
@@ -41,15 +41,15 @@ the rule’s prefix:
 | `quay.io` | `<registry>/quay/coreos/etcd:v3.5.16` |
 | `registry.k8s.io` | `<registry>/registry-k8s-io/pause:3.10` |
 
-`<registry>` is `111111111111.dkr.ecr.eu-west-1.amazonaws.com` throughout. Two
-things follow from “creates a repository on the first pull”. The identity
-doing the pull needs permission to create repositories in the shared account.
-And the repository ECR creates needs a policy that lets the other accounts
-read it. Both are below, and both are the part people forget.
+In these examples, `<registry>` stands for `111111111111.dkr.ecr.eu-west-1.amazonaws.com`.
+Creating a repository on the first pull has two implications. The identity
+pulling the image needs permission to create repositories in the shared
+account. And the repository ECR creates needs a policy that lets the other
+accounts read it. Both permissions are easy to overlook.
 
 ## Docker Hub credentials
 
-Of the four upstreams above only Docker Hub requires authentication. ECR reads
+Of the four upstreams above, only Docker Hub requires authentication. ECR reads
 the credentials from a Secrets Manager secret whose name must start with
 `ecr-pullthroughcache/`. A secret named anything else is rejected when the
 rule is created. The secret holds a Docker Hub username and an access token:
@@ -71,8 +71,8 @@ module "dockerhub_secret" {
 
 ## The upstream registries
 
-The rules are a map, one entry per upstream, with the credential attached to
-the one that needs it:
+The rules form a map with one entry per upstream. Only the Docker Hub
+entry needs credentials.
 
 ```hcl title="locals.tf"
 locals {
@@ -94,13 +94,13 @@ locals {
 }
 ```
 
-## Letting the organisation read
+## Granting read access across the organization
 
-The repositories the cache creates do not exist yet when this is written. So
-their access policy is attached to a repository creation template, and ECR
-applies it to every repository it creates under the prefix. The policy lets
-any principal in the AWS organisation read, and create the repository its
-first pull needs:
+The repositories don’t exist when you write the policy. Attach the
+policy to a repository creation template, and ECR applies it to every
+repository it creates under the prefix. This lets any principal in the AWS
+organization read from the cache and create the repository it needs on the
+first pull.
 
 ```hcl title="policy.tf"
 data "aws_organizations_organization" "current" {}
@@ -129,8 +129,8 @@ locals {
 }
 ```
 
-One module call creates the rule and the creation template for every entry
-of the map:
+One module call creates a rule and a repository creation template for
+each entry in the map.
 
 ```hcl title="main.tf"
 module "ecr_pull_through_caches" {
@@ -149,19 +149,19 @@ module "ecr_pull_through_caches" {
 }
 ```
 
-Tags in a cache have to stay mutable: `python:3.12` upstream moves to a new
-digest with every patch release, and ECR follows it only if the tag may
-change.
+Tags in the cache have to stay mutable. Upstream, `python:3.12` points to
+a new digest with every patch release. ECR can follow those changes only
+if it can update the tag.
 
 ## What the nodes need
 
 An EKS node pulling through the cache needs the usual read actions plus
 `ecr:CreateRepository` and `ecr:BatchImportUpstreamImage`. The first pull of
 any image creates its repository and imports the image on the node’s behalf.
-Without the create permission, the pull fails with a repository-not-found
-error that says nothing about permissions. The [containers roadmap
-issue](https://github.com/aws/containers-roadmap/issues/2053) is where AWS
-explains why. The policy attaches to the node role:
+Without permission to create repositories, the pull fails with a
+repository-not-found error that says nothing about permissions. AWS explains
+why in this [containers roadmap issue](https://github.com/aws/containers-roadmap/issues/2053).
+Attach the policy to the node role.
 
 ```hcl title="nodes.tf"
 data "aws_iam_policy_document" "ecr_pull_through" {
@@ -191,9 +191,9 @@ resource "aws_iam_role_policy_attachment" "ecr_pull_through" {
 
 ## The first pull
 
-After `docker login` to the shared registry from any account in the
-organisation, a pull under a prefix fetches the image upstream, and the
-repository exists afterwards:
+Run `docker login` against the shared registry from any account in the
+organization. The first pull under a configured prefix fetches the image
+from upstream and creates the repository.
 
 ```text
 docker pull 111111111111.dkr.ecr.eu-west-1.amazonaws.com/docker-hub/library/python:3.12
@@ -211,26 +211,26 @@ repository.
 
 ## Limitations
 
-ECR caches a fixed list of upstreams. Docker Hub, ECR Public, Quay and the
-Kubernetes registry are above. GitHub, GitLab and Azure container registries
-have been added since, and they need credentials the way Docker Hub does. A
-registry outside the list cannot be proxied.
+ECR supports a fixed list of upstream registries. The examples above cover
+Docker Hub, ECR Public, Quay, and the Kubernetes registry. ECR has since
+added support for the GitHub, GitLab, and Azure container registries. Like
+Docker Hub, they require credentials. ECR can’t proxy an unlisted registry.
 
-A cached tag is checked against the upstream at most once every 24 hours, so
-a moving tag such as `latest` can lag a day behind. The first pull of any
-image pays the upstream fetch in full.
+ECR checks a cached tag against upstream at most once every 24 hours, so a
+moving tag such as `latest` can lag a day behind. The first pull of each
+image still takes as long as the upstream fetch.
 
-Everything an organisation pulls is stored, and billed, in the shared account.
-A lifecycle policy on the created repositories is the fix, and the creation
-template is where it goes.
+The shared account stores everything the organization pulls and pays for
+that storage. Set a lifecycle policy in the creation template to manage
+how long each repository keeps its images.
 
-The read policy admits the whole organisation. Narrowing it to specific
-accounts means listing them in the template, which then changes whenever an
-account is added.
+The read policy covers the whole organization. To restrict access to
+specific accounts, list them in the template and update the list each time
+you add an account.
 
 ## What’s next?
 
-Manifests still name `docker.io`, `quay.io` and `registry.k8s.io`, and editing
+Manifests still name `docker.io`, `quay.io`, and `registry.k8s.io`, and editing
 every one of them across clusters is the slow part.
 [Rewriting Docker image registries with Kyverno](/blog/posts/rewriting-docker-image-registries-with-kyverno/)
 points pods at the cache without touching the manifests.

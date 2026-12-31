@@ -1,19 +1,18 @@
 ---
 title: Save yourself from formatting hell
-description: Two kinds of pre-commit hook, the ones that fix and the ones that only complain, and why the first commit after adding them fails on purpose.
+description: Some pre-commit hooks fix files, while others only report problems. Here’s why the first commit can fail and what to do next.
 date: 2024-12-08 12:00:00
 categories:
   - pre-commit
   - devex
 ---
 
-Markdown accumulates small inconsistencies: trailing spaces, doubled blank
-lines, a heading with no blank line under it. They surface in diffs and
-reviews where nobody wanted to talk about them. The [pre-commit
+Markdown accumulates small inconsistencies like trailing spaces, extra blank
+lines, and headings with no blank line underneath. They surface in diffs and
+distract reviewers from the actual changes. The [pre-commit
 framework](https://pre-commit.com/) runs formatters and linters on the staged
-files before every commit, so they never reach the diff. The setup is ten
-lines. The part worth a post is what happens on the first commit after adding
-it.
+files before every commit, so those inconsistencies never reach review.
+The setup takes ten lines. What happens on the first commit is worth a post.
 
 > [!NOTE] Versions
 >
@@ -38,20 +37,22 @@ repos:
       - id: markdownlint
 ```
 
-`pip install pre-commit` (or your package manager) installs the framework,
-and `pre-commit install` writes `.git/hooks/pre-commit` in the clone, which
-is what makes the hooks run on `git commit`.
+Install the framework with `pip install pre-commit` or your package manager.
+Then run `pre-commit install` in your clone. It writes `.git/hooks/pre-commit`
+so the hooks run on `git commit`.
 
 ## Two kinds of hook
 
-A hook is a program that receives the staged file names and exits non-zero to
-block the commit. The two hooks from `pre-commit-hooks` are *fixers*: they
-rewrite the file and exit non-zero, so the commit stops and the fix is already
-in the working tree. `markdownlint`, as configured above, is a *checker*: it
-reports and leaves the file alone. The difference shows on the first run. Take
-a file with four problems. It has three trailing spaces after “space”, two
-blank lines in a row, a heading with no blank line under it, and no newline at
-the end. The spaces and the missing newline are invisible in the listing:
+A hook is a program that receives the names of the staged files and can block
+the commit by returning a nonzero exit code. The two hooks from
+`pre-commit-hooks` are *fixers*. When they rewrite a file, they return a
+nonzero exit code. The commit stops, and the fix is already in the working
+tree. As configured above, `markdownlint` is a *checker*. It reports problems
+and leaves the file alone. The difference shows up on the first run. Take
+a file with four problems. Three spaces follow the word “space” at the end of
+a line. There are also two blank lines in a row, a heading with no blank line
+under it, and no newline at the end of the file. The trailing spaces and
+missing newline are invisible in the listing.
 
 ```markdown title="docs/README.md"
 # Notes
@@ -63,8 +64,8 @@ Some text with trailing space
 Next line
 ```
 
-`pre-commit run --all-files` runs every hook on every file, which is how a
-newly added configuration is tried out:
+To try out the new configuration, run `pre-commit run --all-files`. It runs
+every hook on all matching files.
 
 ```text
 pre-commit run --all-files
@@ -90,11 +91,12 @@ pre-commit run --all-files
 # docs/README.md:6 MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Below] [Context: "## Heading without a blank line after"]
 ```
 
-All three failed, for two different reasons. The fixers failed *because they
-changed the file*: `git status` now shows `AM docs/README.md`: the staged copy
-still has the whitespace and the working copy does not. For a fixer, the whole
-fix is to stage again and re-run. The checker failed because the file has two
-problems it will not touch. Re-running reports them again:
+All three hooks failed for two different reasons. The fixers failed *because
+they changed the file*. Now `git status` shows `AM docs/README.md`. The staged
+copy still has the whitespace, and the working copy does not. To satisfy the
+fixers, stage the file again and rerun the hooks. The checker failed because
+the file still has two problems it won’t fix. Run it again and you’ll see
+the same two errors.
 
 ```text
 git add docs/README.md
@@ -109,8 +111,7 @@ pre-commit run --all-files
 # docs/README.md:6 MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Below] [Context: "## Heading without a blank line after"]
 ```
 
-Both of those rules are ones markdownlint can fix, and one argument turns
-the checker into a fixer:
+With one extra argument, markdownlint can fix both problems itself.
 
 ```yaml title=".pre-commit-config.yaml"
       - id: markdownlint
@@ -132,30 +133,29 @@ pre-commit run --all-files
 # markdownlint...................................................Passed
 ```
 
-So the first commit after adding hooks fails on purpose, once per fixer that
-found something. The second one goes through. Which hooks to make fixers is a
-choice. A formatter should fix, because nobody wants to apply its opinion by
-hand. A rule that needs a judgement call should only report, so the author
-makes the call.
+So the first commit fails on purpose if any fixer changes a file. Stage the
+fixes, and the next commit goes through. Which hooks should fix things for you?
+I let formatters make changes because nobody wants to apply a formatter’s
+rules by hand. If a rule requires a judgment call, the hook should flag the
+problem and let the author decide.
 
 ## Start with two hooks
 
-The configuration above is a good first set: it changes nothing anyone
-disagrees with. A linter with a hundred rules on day one produces a
-hundred-line report on the first commit and gets disabled by lunchtime. Add
-a rule when a review comment shows the need for it.
+The two fixers above are a good starting point. Few people disagree about
+trailing spaces or missing newlines. A linter with a hundred rules on day
+one produces a hundred-line report on the first commit and gets disabled
+by lunchtime. Add a rule when a review comment shows the need for it.
 
 ## Limitations
 
-The hooks run only in a clone where `pre-commit install` has been run, and
-`git commit --no-verify` skips them. Running the same
-`pre-commit run --all-files` in continuous integration is what turns them from
-a convention into a rule. That job should cache `~/.cache/pre-commit` between
-runs.
+The hooks run only in clones where you’ve run `pre-commit install`, and
+`git commit --no-verify` skips them. Running `pre-commit run --all-files` in
+continuous integration makes the checks mandatory. That job should cache
+`~/.cache/pre-commit` between runs.
 
 The `rev` pins go stale. `pre-commit autoupdate` moves them to the latest
-tags; Renovate can open the pull request.
+tags. Renovate can open the pull request.
 
-The first `--all-files` run on an existing repository rewrites every file the
-fixers disagree with. That is one large formatting commit, best made on its
-own before anyone else’s branch has to rebase over it.
+The first `--all-files` run on an existing repository rewrites every file
+that needs a fix. I put those changes in a separate formatting commit so
+other contributors can rebase their branches over it in one go.

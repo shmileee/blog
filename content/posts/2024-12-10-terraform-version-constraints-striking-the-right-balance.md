@@ -1,22 +1,23 @@
 ---
-title: "Terraform provider constraints: modules, stacks and the lock file"
-description: Modules declare the minimum they were tested with, stacks pin the major version, and the lock file decides what actually runs.
+title: "Terraform provider constraints: modules, stacks, and the lock file"
+description: Modules declare the minimum provider version they were tested with, stacks pin the major version, and the lock file records what actually runs.
 date: 2024-12-10 09:00:00
 categories:
   - terraform
 ---
 
 Two constraints and one file decide which provider version a Terraform run
-uses. A reusable module declares the oldest version it was tested with. A root
-module, the stack, pins the major version. And `.terraform.lock.hcl` records
-the exact version picked within those two, so that tomorrow’s plan uses what
-today’s did. The first two are policy. The third is the part most explanations
-of `~>` leave out, and the reason the policy is safe.
+uses. A reusable module declares the oldest version it was tested with. The
+root module, or stack, pins the major version. Then `.terraform.lock.hcl`
+records the exact version that Terraform picked within those constraints,
+so tomorrow’s plan uses the same version as today’s. The two constraints
+set the policy. The lock file makes it safe to follow. That’s the part most
+explanations of `~>` leave out.
 
 > [!NOTE] Versions
 >
-> Terraform 1.9 as of December 2024; nothing here has changed in later
-> versions. The provider versions are examples.
+> These examples use Terraform 1.9 as of December 2024. The behavior described
+> here hasn’t changed in later versions. The provider versions are examples.
 
 ## Modules: the minimum that works
 
@@ -35,9 +36,10 @@ terraform {
 }
 ```
 
-A module that pins harder than that, say `~> 5.0`, blocks every root module
-that moves to the next major version until the module is edited. In a
-repository with many modules, that is the upgrade nobody can schedule.
+A stricter constraint like `~> 5.0` prevents every root module that uses this
+module from upgrading to the next major version until someone changes the
+constraint. In a repository with many modules, that’s the upgrade nobody can
+schedule.
 
 ## Stacks: the major version
 
@@ -62,9 +64,9 @@ terraform {
 
 Terraform combines every constraint that applies to a provider. The stack’s
 `~> 5` and the module’s `>= 5.0` combine to `>= 5.0, < 6`. Renovate and
-Dependabot read the same operator and propose updates inside it. A `6.0`
-release then shows up as a pull request that changes the constraint, not as a
-surprise in a plan.
+Dependabot read the same operator and propose updates within that range. When
+`6.0` comes out, the proposed upgrade shows up in a pull request to change
+the constraint. That keeps it from surprising you in a plan.
 
 ## The lock file decides what runs
 
@@ -83,42 +85,43 @@ provider "registry.terraform.io/hashicorp/aws" {
 }
 ```
 
-Every later `init` uses `5.82.2` until something changes the lock file. So
-`~> 5` does not mean “always the latest 5.x”. It means “the 5.x in the lock
-file”, and any other 5.x is one `terraform init -upgrade` away, with no HCL
-edit. Commit the lock file. Without it, two machines running `init` a week
-apart pick two versions, and the plan differs for a reason no diff shows. With
-it, a provider update is a visible change to one file, and Renovate can make
-that change on its own.
+Every later `init` uses `5.82.2` until something changes the lock file. With
+`~> 5`, Terraform still uses the 5.x release recorded in the lock file
+even if a newer 5.x release is available. To move to the latest compatible
+5.x release, run `terraform init -upgrade`. You don’t need to edit any HCL.
+Commit the lock file.
+Otherwise, two machines running `init` a week apart can pick different
+versions and produce different plans even though the code hasn’t changed.
+With the lock file in Git, a provider update is a visible change to one file,
+and Renovate can make that change on its own.
 
 ## Providers that break in minor versions
 
-Some providers, community-maintained ones especially, ship breaking changes in
-minor or patch releases. For those the stack pins tighter: `~> 5.2.1`
-(`>= 5.2.1, < 5.3`) or the exact `= 5.2.1`. Every update is then an edit
-someone chose to make. The lock file already keeps the installed version
-stable. The tighter constraint adds that an `-upgrade` cannot move past what
-was tested.
+Some providers, especially community-maintained ones, ship breaking changes
+in minor or patch releases. For those, use a tighter constraint like `~> 5.2.1`
+(`>= 5.2.1, < 5.3`) or pin the exact version with `= 5.2.1`. The lock file
+already keeps the installed version stable. The tighter constraint also
+prevents `-upgrade` from going beyond the range you’ve tested.
 
 ## Limitations
 
-The constraints can rule out every version. A module that raises its minimum
-to `>= 6.0` while stacks still pin `~> 5` fails `init` with an error naming
-both. The fix is three changes in order: the stack’s constraint, then the lock
-file, then the plan.
+The constraints can rule out every version. If a module raises its minimum
+to `>= 6.0` while the stack still pins `~> 5`, `init` fails with an error
+that names both constraints. Update the stack’s constraint first, then
+update the lock file and rerun the plan.
 
-A pinned major version still lets behaviour change. Providers deprecate
-arguments and change defaults inside a major version, and `~> 5` lets those in
-on the next `-upgrade`. The lock file is what makes that a moment you choose
-rather than a random one.
+Pinning the major version still leaves room for changes in behavior.
+Providers deprecate arguments and change defaults within a major version,
+and `~> 5` lets those changes in on the next `-upgrade`. With the lock
+file, you choose when that happens.
 
-The lock file records hashes per platform. A lock file written on macOS and
-used in Linux CI needs `terraform providers lock -platform=linux_amd64` run
-once, or `init` in CI reports a checksum it cannot verify.
+The lock file records hashes for each platform. If you create it on macOS
+and use it in Linux CI, run `terraform providers lock -platform=linux_amd64`
+once. Otherwise, `init` in CI reports a checksum it cannot verify.
 
 ## What’s next?
 
-In a monorepo of many stacks the constraint in every `versions.tf` is the
-same line, and it is the line that drifts when a stack is copied.
+In a monorepo with many stacks, the same constraint appears in every
+`versions.tf`. It’s easy for those copies to drift apart.
 [Generating Terraform providers with Terramate](/blog/posts/generating-terraform-providers-with-terramate/)
-writes it once, as a declaration, and generates every stack’s copy from it.
+shows how to declare the constraint once and generate each stack’s copy.

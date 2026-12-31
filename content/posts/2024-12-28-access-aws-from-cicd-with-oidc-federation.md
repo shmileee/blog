@@ -1,6 +1,6 @@
 ---
 title: Access AWS from CI/CD with OIDC federation
-description: "GitHub Actions and CircleCI assume an IAM role with a short-lived token instead of a stored access key: the Terraform for both, and the trust conditions that decide who gets in."
+description: "Use Terraform to let GitHub Actions and CircleCI assume an IAM role with a short-lived token and set trust conditions to control who gets access."
 date: 2024-12-28 15:00:00
 categories:
   - aws
@@ -10,30 +10,34 @@ categories:
 
 A pipeline that deploys to AWS needs credentials. The usual answer used to be
 an IAM user’s access key stored in the CI system’s secrets. The key never
-expires, anyone with access to the secrets can copy it, and rotating it is a
-project. OpenID Connect replaces it. The CI system signs a token that says
-which repository is running. AWS checks the signature and hands out
-credentials that expire in an hour. This is the Terraform for GitHub Actions
-and CircleCI, and the conditions in the trust policy that decide who gets in.
+expires. Anyone with access to the secrets can copy it, and rotating it is a
+project in itself. With OpenID Connect, the CI system signs a token that
+identifies the repository running the job. AWS checks the signature and
+hands out credentials that expire in an hour. I’ll show the Terraform
+configuration for GitHub Actions and CircleCI and the trust policy conditions
+that decide who gets in.
 
 > [!NOTE] Versions and placeholders
 >
-> Terraform AWS provider 5.x, `aws-actions/configure-aws-credentials@v4` and
-> the `circleci/aws-cli@5.1.2` orb, as of December 2024. The account id
-> `111111111111`, `example-bucket`, `<my-org/my-repo>` and the CircleCI
-> organisation id `123e4567-e89b-12d3-a456-426614174000` are placeholders.
+> These examples use the Terraform AWS provider 5.x,
+> `aws-actions/configure-aws-credentials@v4`, and the `circleci/aws-cli@5.1.2`
+> orb as of December 2024. The account ID `111111111111`, `example-bucket`,
+> `<my-org/my-repo>`, and the CircleCI organization ID
+> `123e4567-e89b-12d3-a456-426614174000` are placeholders.
 
 ## How the trust works
 
 Three parties are involved. The CI provider issues a signed JSON Web Token for
-every job. It carries an issuer (`iss`), an audience (`aud`) and a subject
-(`sub`) that names what is running. AWS holds an *OIDC identity provider* per
-issuer, and fetches the issuer’s public keys from it. An IAM role’s trust
-policy names that provider and puts conditions on the claims. A job whose
-token matches them may call `sts:AssumeRoleWithWebIdentity` and gets
-credentials for the role, valid for an hour by default. Nothing is stored
-anywhere, so the conditions are the only place access is decided. The claims a
-GitHub Actions job presents:
+every job. The token carries an issuer (`iss`), an audience (`aud`), and a
+subject (`sub`) that identifies what’s running. AWS has one *OIDC identity
+provider* per issuer and fetches the issuer’s public keys. An IAM role’s
+trust policy names that provider and sets conditions on the claims. A job
+whose token meets those conditions can call `sts:AssumeRoleWithWebIdentity`
+to get credentials for the role. They’re valid for an hour by default.
+There’s no long-lived access key to store. The trust policy conditions
+determine who can assume the role.
+
+Here are the claims a GitHub Actions job presents.
 
 | Claim | Value |
 | --- | --- |
@@ -41,7 +45,7 @@ GitHub Actions job presents:
 | `aud` | `sts.amazonaws.com` |
 | `sub` | `repo:<org>/<repo>:ref:refs/heads/main` |
 
-And a CircleCI job’s:
+A CircleCI job presents a different set of values.
 
 | Claim | Value |
 | --- | --- |
@@ -50,13 +54,13 @@ And a CircleCI job’s:
 | `sub` | `org/<org-id>/project/<project-id>/user/<user-id>` |
 
 GitHub’s subject carries the repository and the ref, so the trust policy below
-checks `sub`. CircleCI’s issuer is already scoped to one organisation, so the
+checks `sub`. CircleCI’s issuer is already scoped to one organization, so the
 simplest policy checks `aud`. A per-project policy adds a `sub` condition.
 
 ## What the role may do
 
-Both roles below get the same permission, read access to one bucket, so the
-policy is written once and attached twice:
+Both roles below need read access to the same bucket, so I write the policy
+once and attach it twice.
 
 ```hcl title="permissions.tf"
 data "aws_iam_policy_document" "s3_read" {
@@ -75,7 +79,7 @@ resource "aws_iam_policy" "s3_read" {
 
 ## GitHub Actions
 
-One identity provider per AWS account represents GitHub. The thumbprint is the well-known one from [GitHub’s documentation](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services). Since mid-2023, AWS checks GitHub’s tokens against its own trusted root certificates instead of this value, as [GitHub’s changelog](https://github.blog/changelog/2023-06-27-github-actions-update-on-oidc-integration-with-aws) explains, so it no longer needs rotating:
+Each AWS account needs one identity provider for GitHub. The thumbprint here comes from [GitHub’s documentation](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services). Since mid-2023, AWS has used its own trusted root certificates to verify GitHub’s tokens, as [GitHub’s changelog](https://github.blog/changelog/2023-06-27-github-actions-update-on-oidc-integration-with-aws) explains. You no longer need to rotate this thumbprint.
 
 ```hcl title="github.tf"
 resource "aws_iam_openid_connect_provider" "github" {
@@ -85,7 +89,7 @@ resource "aws_iam_openid_connect_provider" "github" {
 }
 ```
 
-The trust policy admits one repository, on any ref:
+The trust policy allows jobs from a single repository on any ref.
 
 ```hcl title="github.tf"
 data "aws_iam_policy_document" "github_assume" {
@@ -123,8 +127,8 @@ resource "aws_iam_role_policy_attachment" "github_actions_s3" {
 }
 ```
 
-The workflow needs `id-token: write` to be issued a token at all, and the
-official action does the exchange:
+The workflow needs `id-token: write` to request a token. The official action
+exchanges that token for AWS credentials.
 
 ```yaml title=".github/workflows/deploy.yaml"
 name: deploy
@@ -148,8 +152,8 @@ jobs:
       - run: aws s3 ls s3://example-bucket
 ```
 
-The first `run` step is the proof: the job is the role, under a session named
-by the action, and no key was involved:
+The first `run` step confirms that the job assumed the role using the session
+name the action supplied. No stored access key was involved.
 
 ```text
 aws sts get-caller-identity
@@ -162,7 +166,7 @@ aws sts get-caller-identity
 
 ## CircleCI
 
-CircleCI issues tokens per organisation, so the provider URL and the audience both carry the organisation id. It is under **Organization Settings** → **Overview** in the [CircleCI UI](https://app.circleci.com). The thumbprint is that of the issuer’s certificate chain, found the way [AWS documents](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc_verify-thumbprint.html), and written as forty hexadecimal characters:
+CircleCI issues tokens per organization, so the provider URL and the audience both include the organization ID. You’ll find it under **Organization Settings** → **Overview** in the [CircleCI UI](https://app.circleci.com). Follow [AWS’s instructions](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc_verify-thumbprint.html) to get the thumbprint from the issuer’s certificate chain. Enter it as forty hexadecimal characters.
 
 ```hcl title="circleci.tf"
 locals {
@@ -176,9 +180,9 @@ resource "aws_iam_openid_connect_provider" "circleci" {
 }
 ```
 
-The trust policy lets in every project in the organisation. Restricting it to
-one project takes a second condition: `StringLike` on `sub` with
-`org/<org-id>/project/<project-id>/user/*`:
+The trust policy allows every project in the organization. To restrict
+access to one project, add a second condition using `StringLike` on `sub`
+with the pattern `org/<org-id>/project/<project-id>/user/*`.
 
 ```hcl title="circleci.tf"
 data "aws_iam_policy_document" "circleci_assume" {
@@ -210,7 +214,7 @@ resource "aws_iam_role_policy_attachment" "circleci_s3" {
 }
 ```
 
-The `aws-cli` orb does the exchange:
+The `aws-cli` orb handles the token exchange.
 
 ```yaml title=".circleci/config.yml"
 version: 2.1
@@ -229,32 +233,33 @@ jobs:
       - run: aws s3 ls s3://example-bucket
 ```
 
-The same `get-caller-identity` step prints `assumed-role/circleci-role/…`, and
-the same check applies: no key anywhere in the configuration.
+The same `get-caller-identity` step prints `assumed-role/circleci-role/…` as part
+of the role ARN.
+Once again, there’s no access key anywhere in the configuration.
 
 ## Limitations
 
 An AWS account holds one identity provider per issuer URL. A second
 `aws_iam_openid_connect_provider` for GitHub in the same account fails with
-`EntityAlreadyExists`. So in a repository of many Terraform stacks, the
-provider belongs to one shared stack and the roles reference its ARN.
+`EntityAlreadyExists`. So in a repository with many Terraform stacks, define
+the provider in one shared stack and have the roles reference its ARN.
 
-`repo:<my-org/my-repo>:*` lets in every branch, tag and pull request of the
-repository. A role that can deploy should match the ref,
-`repo:my-org/my-repo:ref:refs/heads/main`, or the environment,
-`repo:my-org/my-repo:environment:production`. Those two never both match. A
-job that references a GitHub environment gets the `environment:` form of `sub`
-and no longer matches a `ref:` condition. That is the usual reason a role that
-used to work starts refusing a workflow.
+`repo:<my-org/my-repo>:*` allows every branch, tag, and pull request in the
+repository. A deployment role’s trust policy should match either a specific ref
+(`repo:my-org/my-repo:ref:refs/heads/main`) or a specific environment
+(`repo:my-org/my-repo:environment:production`). The two never match at the
+same time. A job that references a GitHub environment gets the `environment:`
+form of `sub` and no longer matches a `ref:` condition. That’s the usual
+reason a workflow suddenly loses access to a role it used to assume.
 
-The CircleCI `aud` condition lets in every project in the organisation. It
-cannot tell a production pipeline from a fork’s. Per-project access needs the
-`sub` condition, and the project id in it.
+The CircleCI `aud` condition allows every project in the organization. It
+can’t distinguish a production pipeline from one running in a fork. To
+restrict access to one project, include its ID in the `sub` condition.
 
-Credentials last an hour unless the action or orb asks for more, up to the
-role’s maximum session duration. A job longer than that needs the longer
-setting, not a retry.
+Credentials last an hour unless the action or orb requests a longer session,
+up to the role’s maximum session duration. If a job takes longer than an
+hour, extend the session. Retrying the job won’t help.
 
-Where the runner has no OIDC issuer, such as an on-premises agent with no
+If the runner has no OIDC issuer, as with an on-premises agent that has no
 identity of its own, the static key remains the only option. Everything above
 is an argument for giving that runner an identity instead.

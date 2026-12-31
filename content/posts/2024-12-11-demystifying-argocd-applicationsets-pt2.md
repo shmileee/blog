@@ -1,6 +1,6 @@
 ---
 title: "Pointing an ApplicationSet at Helm and Kustomize: five options"
-description: The source field renders manifests four different ways; the constraint that picks each option, the fields it needs, and the setting Argo CD needs before Kustomize may inflate a chart.
+description: Compare five ways to deploy Helm charts and Kustomize overlays with Argo CD. See which source fields each option requires and how to enable Helm in Kustomize.
 date: 2024-12-11 11:00:00
 categories:
   - argocd
@@ -10,16 +10,16 @@ categories:
 
 The generators from [the first
 post](/blog/posts/demystifying-argocd-applicationsets-pt1/) produce
-parameters. The template’s `spec.source` is where they are used. It is the
-field newcomers find confusing. Argo CD renders manifests four different ways,
-and each way wants a different subset of it. Below are the five ways I point
-an `ApplicationSet` at Helm and Kustomize, each with the one constraint that
-decides for it.
+parameters for the template’s `spec.source` field. This is where newcomers
+often get stuck. Argo CD supports four ways to render manifests. Each
+requires a different combination of fields. I use five `ApplicationSet`
+configurations for Helm and Kustomize. Here’s when I choose each one.
 
 > [!NOTE] Series and versions
 >
-> Second of two posts on `ApplicationSet`. Argo CD 2.x and kustomize 5 as of
-> December 2024; repositories, chart versions and paths are placeholders. The
+> This is the second of two posts on `ApplicationSet`. The examples use
+> Argo CD 2.x and Kustomize 5 as of December 2024. Repositories, chart
+> versions, and paths are placeholders. The
 > [`Application` specification](https://argo-cd.readthedocs.io/en/latest/user-guide/application-specification)
 > lists every field.
 
@@ -40,10 +40,10 @@ inside a `valueFiles` entry is how one set serves several environments.
 
 ## Option 1: a chart from a Helm repository
 
-For a third-party chart with a handful of overrides. The chart repository is
-not yours, so there is nowhere to put a values file. Overrides are inline, and
-the same for every application the set generates, unless a generator variable
-supplies them:
+Use this for a third-party chart that needs only a handful of overrides.
+You don’t control the chart repository, so you can’t put a values file
+there. Inline overrides apply to every application the set generates unless
+a generator variable supplies different values.
 
 ```yaml
 spec:
@@ -60,9 +60,9 @@ spec:
 
 ## Option 2: a chart in Git
 
-For a chart that needs a values file per environment. A directory in your
-repository holds a `Chart.yaml` that declares the real chart as a dependency,
-and the value files beside it:
+Use this when a chart needs a separate values file for each environment.
+Put the values files in a directory in your repository alongside a
+`Chart.yaml` that declares the upstream chart as a dependency.
 
 ```yaml
 spec:
@@ -90,13 +90,13 @@ dependencies:
     repository: https://helm.releases.hashicorp.com
 ```
 
-The dependency is a subchart, so every value in those files sits under the
-dependency’s name, `vault:`, not at the top level.
+The dependency is a subchart, so nest every value in those files under
+the dependency’s name, `vault:`.
 
 ## Option 3: a Kustomize directory
 
-For manifests of your own. `path` names a directory with a
-`kustomization.yaml`, and Argo CD runs `kustomize build` on it:
+Use this for your own manifests. The `path` field names a directory with a
+`kustomization.yaml` file, and Argo CD runs `kustomize build` on it.
 
 ```yaml
 spec:
@@ -110,10 +110,10 @@ spec:
 
 ## Option 4: a chart inflated by Kustomize
 
-For a third-party chart that needs patches after rendering. Kustomize’s
-`helmCharts` field downloads and renders the chart, and the rest of the
-kustomization applies to the result. The `ApplicationSet` points at the
-directory exactly as in option 3:
+Use this for a third-party chart that needs patches after rendering.
+Kustomize’s `helmCharts` field downloads and renders the chart, and
+Kustomize applies the rest of the configuration to the result. The
+`ApplicationSet` points at the directory exactly as in option 3.
 
 ```yaml title="kustomize/grafana/kustomization.yaml"
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -142,24 +142,24 @@ data:
   kustomize.buildOptions: --enable-helm
 ```
 
-One values file per chart was the field’s limit for a long time. Kustomize 5
-added `additionalValuesFiles`, so common plus per-environment values no
-longer need option 5, unless the chart definition itself is shared across
-overlays.
+For a long time, this field supported only one values file per chart.
+Kustomize 5 added `additionalValuesFiles`, so you can combine shared and
+environment-specific values without resorting to option 5. You may still
+need it if several overlays share the chart definition itself.
 
 ## Option 5: `HelmChartInflationGenerator`
 
 > [!WARNING] Deprecated generator
 >
-> `HelmChartInflationGenerator` is deprecated in favour of `helmCharts`, which
-> now takes the same fields. One thing the generator can still do that a
-> `helmCharts` entry cannot is be shared. One definition sits in a base
-> directory, every overlay references it, and each overlay’s own `values.yaml`
-> is merged over it.
+> `HelmChartInflationGenerator` is deprecated in favor of `helmCharts`,
+> which now accepts the same fields. The generator still has one advantage
+> over a `helmCharts` entry. Several overlays can share a single definition
+> in a base directory. Each overlay references that definition and merges
+> its own `values.yaml` over the base values.
 
-For a third-party chart with several overlays that each add their own values
-on top of shared ones. The generator lives in a base directory; each overlay
-references it and contributes a `values.yaml` that merges over the base’s:
+This setup works for a third-party chart with several overlays, each
+adding its own values to a shared set. The generator lives in a base
+directory, and each overlay supplies a `values.yaml` file.
 
 ```yaml title="kustomize/argocd/base/helm-generator.yaml"
 apiVersion: builtin
@@ -186,10 +186,10 @@ resources:
   - ../../shared
 ```
 
-Every overlay needs its own `values.yaml`, empty if it has nothing to add,
-because `valuesFile` is resolved against the overlay that runs the
-generator. The `ApplicationSet` points at the overlay, and `--enable-helm`
-applies here too:
+Every overlay needs its own `values.yaml` file because Kustomize resolves
+`valuesFile` relative to the overlay that runs the generator. Leave the file
+empty if the overlay has nothing to add. The `ApplicationSet` points at
+the overlay, and `--enable-helm` applies here too.
 
 ```yaml
 spec:
@@ -203,19 +203,19 @@ spec:
 
 ## Limitations
 
-Four rendering paths in one field means four ways to be wrong, and the error
-shows up in the repo server’s logs rather than in the manifest. Three commands
-show what Argo CD will actually apply: `helm template`,
-`kustomize build --enable-helm` and `argocd app manifests <app>`. A change to
-a `source` is not reviewed until one of them has run.
+Four rendering paths in one field mean four ways to get it wrong. When
+something fails, look in the repo server’s logs for the error. To see what
+Argo CD will actually apply, run `helm template`,
+`kustomize build --enable-helm`, or `argocd app manifests <app>`. I consider
+a review of a `source` change incomplete until one of those commands has run.
 
 Options 4 and 5 download the chart on every render. A repo server that
-renders many applications from the same chart fetches it many times, and an
-unreachable chart repository fails every one of them at once.
+renders many applications from the same chart fetches it repeatedly. If
+the chart repository goes down, all those renders fail at once.
 
-`targetRevision` means different things by kind: a chart version for a Helm
-repository, a Git ref otherwise. A generator that supplies it has to know
-which kind of source it is filling.
+The meaning of `targetRevision` depends on the source. It’s a chart version
+for a Helm repository and a Git ref otherwise. A generator that supplies
+it needs to know which kind of source it’s configuring.
 
 Option 5 will not last. Kustomize keeps the generator for compatibility, and a
 future release may drop it. The overlays that share one generator are the ones
